@@ -7,7 +7,8 @@ import time
 import tkinter as tk
 from tkinter import messagebox, ttk
 
-from cloud import Cloud
+from cloud import Cloud, FALLBACK_REPLY_LIMIT, REPLY_STYLES, configured_fallback_replies
+from company_match import choose_cloud_position, match_cloud_company
 from daily import fingerprint, normalize_inventory, today, validate_mapping
 from preferences import DEFAULT_ROOT, Preferences
 import reply
@@ -22,6 +23,12 @@ BORDER = '#d8e2e8'
 HEADER_BG = '#eaf1f5'
 MAX_VISIBLE_ROWS = 5.5
 AUTO_START_SECONDS = 300
+DEFAULT_COMPANY_ALIASES = {
+    '无锡星驱动力科技': '05 吉利桐乡',
+    '无锡星驱动力': '05 吉利桐乡',
+    '无锡星驱': '05 吉利桐乡',
+    '美硕科技': '10 温州美硕',
+}
 TABLE_COLUMNS = (
     ('开启', 0, 72),
     ('BOSS 岗位名称 / 状态', 3, 300),
@@ -47,7 +54,11 @@ class MappingWindow:
         self.preferences = Preferences(self.config_root)
         self.cloud_catalog = {}
         self.projects = []
+        self.boss_jobs = {}
+        self.company_scan_error = ''
+        self.auto_matched = 0
         self.rows = []
+        self.reply_preferences_window = None
         self.cloud_ready = False
         self.auto_started = False
         self.auto_start_deadline = None if settings else time.monotonic() + AUTO_START_SECONDS
@@ -103,7 +114,15 @@ class MappingWindow:
         tk.Label(path_card, text='已自动创建', bg='#d8eee9', fg='#146b5b',
                  font=('Microsoft YaHei UI', 8, 'bold'), padx=8, pady=2).pack(side='right', padx=14)
 
-        self.message = tk.StringVar(value='正在连接云端知识库…')
+        preferences = tk.Frame(content, bg='#ffffff', highlightbackground=BORDER, highlightthickness=1)
+        preferences.pack(fill='x', pady=(10, 0))
+        self.reply_preferences_summary = tk.StringVar(value=self.reply_preferences_text(self.cfg))
+        tk.Label(preferences, textvariable=self.reply_preferences_summary, bg='white', fg=INK,
+                 font=('Microsoft YaHei UI', 10)).pack(side='left', padx=16, pady=10)
+        ttk.Button(preferences, text='回复偏好…', command=self.open_reply_preferences).pack(
+            side='right', padx=14, pady=8)
+
+        self.message = tk.StringVar(value='配置加载中，请稍后...')
         self.message_label = tk.Label(content, textvariable=self.message, bg=BG, fg=MUTED,
                                       anchor='w', font=('Microsoft YaHei UI', 9))
         self.message_label.pack(fill='x', pady=(10, 8))
@@ -152,6 +171,85 @@ class MappingWindow:
         self.save_button.pack(side='right', padx=(0, 10))
         table_card.pack(fill='both', expand=True)
 
+    @staticmethod
+    def reply_preferences_text(cfg):
+        style = cfg.get('reply_style') or REPLY_STYLES[0]
+        count = len(configured_fallback_replies(cfg.get('fallback_replies')))
+        return f'回复风格  {style}    ·    保底话术  {count} 条'
+
+    def open_reply_preferences(self):
+        if self.reply_preferences_window is not None:
+            self.reply_preferences_window.focus_set()
+            return
+        try:
+            cfg = reply.config()
+        except (OSError, ValueError) as exc:
+            messagebox.showerror('读取回复偏好失败', str(exc), parent=self.root)
+            return
+        if cfg.get('account') != self.inventory['account']:
+            messagebox.showerror('读取回复偏好失败', 'BOSS 账号已切换，请重新打开设置。', parent=self.root)
+            return
+        window = tk.Toplevel(self.root, bg=BG)
+        self.reply_preferences_window = window
+        window.title('回复偏好')
+        window.transient(self.root)
+        window.minsize(570, 380)
+        window.grab_set()
+        panel = ttk.Frame(window, padding=18)
+        panel.pack(fill='both', expand=True)
+        controls = ttk.Frame(panel)
+        controls.pack(fill='x', pady=(0, 14))
+        ttk.Label(controls, text='回复风格').pack(side='left', padx=(0, 12))
+        saved_style = cfg.get('reply_style')
+        style = tk.StringVar(window, value=saved_style if saved_style in REPLY_STYLES else REPLY_STYLES[0])
+        style_box = ttk.Combobox(controls, textvariable=style, values=REPLY_STYLES,
+                                 state='readonly', style='Mapping.TCombobox')
+        style_box.pack(side='left')
+
+        ttk.Label(panel, text='保底话术').pack(anchor='w')
+        ttk.Label(panel, text=f'每行一条，可增删或调整顺序，每条最多 {FALLBACK_REPLY_LIMIT} 字。'
+                             '系统优先使用近期未发过的话术；留联系方式会根据聊天记录补充。',
+                  wraplength=520, justify='left').pack(anchor='w', pady=(4, 8))
+        templates = ttk.Frame(panel)
+        templates.pack(fill='both', expand=True)
+        editor = tk.Text(templates, width=58, height=8, wrap='word', padx=8, pady=7,
+                         font=('Microsoft YaHei UI', 10), undo=True)
+        scrollbar = ttk.Scrollbar(templates, orient='vertical', command=editor.yview)
+        editor.configure(yscrollcommand=scrollbar.set)
+        scrollbar.pack(side='right', fill='y')
+        editor.pack(side='left', fill='both', expand=True)
+        editor.insert('1.0', '\n'.join(configured_fallback_replies(cfg.get('fallback_replies'))))
+        error = tk.StringVar(window)
+        tk.Label(panel, textvariable=error, bg=BG, fg='#a05b10', anchor='w').pack(fill='x', pady=(3, 3))
+
+        def close(_event=None):
+            self.reply_preferences_window = None
+            window.destroy()
+
+        def save_preferences():
+            try:
+                current = reply.save_reply_preferences(
+                    self.inventory['account'], style.get(), editor.get('1.0', 'end-1c'))
+            except (OSError, ValueError) as exc:
+                error.set(str(exc))
+                return
+            self.cfg = current
+            self.reply_preferences_summary.set(self.reply_preferences_text(current))
+            close()
+
+        buttons = ttk.Frame(panel)
+        buttons.pack(fill='x')
+        ttk.Button(buttons, text='取消', command=close).pack(side='right')
+        ttk.Button(buttons, text='保存回复偏好', command=save_preferences).pack(side='right', padx=(0, 8))
+        window.protocol('WM_DELETE_WINDOW', close)
+        window.bind('<Escape>', close)
+        def focus_next(event):
+            event.widget.tk_focusNext().focus_set()
+            return 'break'
+
+        editor.bind('<Tab>', focus_next)
+        style_box.focus_set()
+
     def _fit_window_height(self):
         self.canvas.configure(height=1)
         self.root.update_idletasks()
@@ -180,15 +278,20 @@ class MappingWindow:
         if boss['status'] != 'active':
             check.configure(state='disabled')
 
-        status = '开放中' if boss['status'] == 'active' else '上架状态待核实'
+        status = '' if boss['status'] == 'active' else '上架状态待核实'
         if boss.get('visibility_warning'):
-            status += ' · 曝光受限'
+            status = '曝光受限' if not status else status + ' · 曝光受限'
         title_box = tk.Frame(self.body, bg=background)
         title_box.grid(row=grid_row, column=1, sticky='ew', padx=(0, 8), pady=10)
         tk.Label(title_box, text=str(boss['title']).strip(), bg=background, fg=INK, anchor='w',
                  font=('Microsoft YaHei UI', 10, 'bold')).pack(anchor='w')
-        tk.Label(title_box, text=status, bg=background, fg='#a05b10' if boss.get('visibility_warning') else MUTED,
-                 anchor='w', font=('Microsoft YaHei UI', 8)).pack(anchor='w', pady=(3, 0))
+        if status:
+            tk.Label(title_box, text=status, bg=background,
+                     fg='#a05b10' if boss.get('visibility_warning') else MUTED,
+                     anchor='w', font=('Microsoft YaHei UI', 8)).pack(anchor='w', pady=(3, 0))
+        company_label = tk.Label(title_box, text='BOSS企业：读取中...', bg=background,
+                                 fg=MUTED, anchor='w', font=('Microsoft YaHei UI', 8))
+        company_label.pack(anchor='w', pady=(2, 0))
 
         company_box = ttk.Combobox(self.body, textvariable=cloud, state='disabled',
                                    style='Mapping.TCombobox')
@@ -199,7 +302,8 @@ class MappingWindow:
         tk.Frame(self.body, bg=BORDER, height=1).grid(
             row=grid_row + 1, column=0, columnspan=4, sticky='ew')
         record = {'boss': boss, 'enabled': enabled, 'cloud': cloud, 'position': position,
-                  'check': check, 'company_box': company_box, 'position_box': position_box}
+                  'check': check, 'company_box': company_box, 'position_box': position_box,
+                  'company_label': company_label}
         company_box.bind('<<ComboboxSelected>>', lambda event, row=record: self.change_company(row))
         position_box.bind('<<ComboboxSelected>>', lambda event, row=record: self.persist_row(row))
         self.rows.append(record)
@@ -215,19 +319,55 @@ class MappingWindow:
             }
             self.projects = sorted(self.cloud_catalog)
             self.cloud_ready = cloud.capabilities().get('stateless_hr_reply') == 1
+            try:
+                from native_uia import Bridge
+                result = Bridge(self.cfg).job_companies()
+                self.boss_jobs = {
+                    item['title']: item for item in result.get('jobs', [])
+                    if item.get('title') and item.get('company')
+                }
+            except Exception as exc:
+                self.company_scan_error = str(exc)
             self.root.after(0, self.cloud_loaded)
         except Exception:
             self.root.after(0, lambda: self.message.set('云端知识库连接失败，暂不能启动自动化。'))
 
     def cloud_loaded(self):
+        aliases = dict(DEFAULT_COMPANY_ALIASES)
+        aliases.update(self.preferences.company_aliases(self.inventory['account']))
+        self.auto_matched = 0
         for row in self.rows:
             row['company_box']['values'] = self.projects
             row['company_box'].configure(state='readonly')
+            card = self.boss_jobs.get(row['boss']['title'])
+            if card:
+                row['company_label'].configure(
+                    text=f"BOSS企业：{card['company']} · {card['city']}")
+            else:
+                row['company_label'].configure(text='BOSS企业：未读取到')
             saved = self.saved_choice(row['boss'])
             if saved.get('cloud_company') in self.cloud_catalog:
                 row['cloud'].set(saved['cloud_company'])
-                self.change_company(row, preferred=saved.get('cloud_position', ''))
+                row['auto_filled'] = bool(saved.get('auto_filled'))
+                self.change_company(
+                    row, preferred=('' if row['auto_filled']
+                                    else saved.get('cloud_position', '')), persist=False)
                 row['enabled'].set(bool(saved.get('enabled')))
+                continue
+            boss_company = (card or {}).get('company', '')
+            project = match_cloud_company(
+                boss_company, self.projects, aliases=aliases)
+            if not project:
+                row['position_box']['values'] = []
+                row['position_box'].configure(state='disabled')
+                continue
+            position = choose_cloud_position(
+                row['boss']['title'], self.cloud_catalog[project])
+            row['cloud'].set(project)
+            self.change_company(row, preferred=position, persist=False)
+            row['enabled'].set(row['boss'].get('status') == 'active')
+            self.persist_row(row, auto_filled=True)
+            self.auto_matched += 1
         self.update_ready()
 
     def saved_choice(self, boss):
@@ -247,20 +387,25 @@ class MappingWindow:
                 'cloud_position': matches[0].get('cloud_position'),
                 'enabled': matches[0].get('enabled', False)}
 
-    def change_company(self, row, preferred=''):
+    def change_company(self, row, preferred='', persist=True):
         company = row['cloud'].get()
         positions = self.cloud_catalog.get(company, [])
         row['position_box']['values'] = positions
         row['position_box'].configure(state='readonly' if positions else 'disabled')
-        selected = preferred if preferred in positions else (positions[0] if positions else '')
+        selected = (preferred if preferred in positions
+                    else choose_cloud_position(row['boss']['title'], positions))
         row['position'].set(selected)
-        self.persist_row(row)
+        if persist:
+            self.persist_row(row)
 
-    def persist_row(self, row):
+    def persist_row(self, row, auto_filled=False):
+        row['auto_filled'] = auto_filled
+        card = self.boss_jobs.get(row['boss']['title'], {})
         self.preferences.update(
             self.inventory['account'], row['boss'],
             cloud_company=row['cloud'].get(), cloud_position=row['position'].get(),
-            enabled=row['enabled'].get(), confirmed=False)
+            enabled=row['enabled'].get(), confirmed=False,
+            boss_company=card.get('company', ''), auto_filled=auto_filled)
         self.update_ready()
 
     def update_ready(self):
@@ -272,13 +417,23 @@ class MappingWindow:
                     for row in self.rows)
         self.save_button.configure(state='normal' if valid else 'disabled')
         if valid:
-            self.message.set(f'云端知识库已连接，共 {len(self.projects)} 家企业。确认后保存并开始。')
+            summary = f'云端知识库已连接，共 {len(self.projects)} 家企业。'
+            if self.auto_matched:
+                summary += f'已自动匹配 {self.auto_matched} 个未选择岗位。'
+            if self.company_scan_error:
+                summary += '职位管理企业读取不完整，请核对。'
+            self.message.set(summary + '确认后保存并开始。')
             self.message_label.configure(fg='#146b5b')
         else:
-            self.message.set('请开启至少一个岗位，并选择云端企业和云端岗位。')
+            message = '请开启至少一个岗位，并选择云端企业和云端岗位。'
+            if self.company_scan_error:
+                message += ' 职位管理企业读取失败。'
+            self.message.set(message)
             self.message_label.configure(fg=MUTED)
 
     def save(self, automatic=False):
+        if self.reply_preferences_window is not None:
+            return
         try:
             self.auto_started = True
             choices = [{
@@ -303,10 +458,16 @@ class MappingWindow:
             reply.save(path, mapping)
             reply.save(self.state / 'last-mapping.json', mapping)
             for row in self.rows:
+                card = self.boss_jobs.get(row['boss']['title'], {})
+                self.preferences.set_company_alias(
+                    self.inventory['account'], card.get('company', ''),
+                    row['cloud'].get())
                 self.preferences.update(
                     self.inventory['account'], row['boss'],
                     cloud_company=row['cloud'].get(), cloud_position=row['position'].get(),
-                    enabled=row['enabled'].get(), confirmed=True)
+                    enabled=row['enabled'].get(), confirmed=True,
+                    boss_company=card.get('company', ''),
+                    auto_filled=row.get('auto_filled', False))
             cfg = reply.config()
             cfg['job_config_root'] = str(self.config_root)
             cfg['cloud_mapping_preferences'] = str(self.preferences.path)
@@ -360,6 +521,9 @@ class MappingWindow:
 
     def poll_auto_start(self):
         if self.settings_mode or self.auto_started or self.auto_start_deadline is None:
+            return
+        if self.reply_preferences_window is not None:
+            self.root.after(500, self.poll_auto_start)
             return
         remaining = max(0, int(self.auto_start_deadline - time.monotonic() + .999))
         valid = self.cloud_ready and any(

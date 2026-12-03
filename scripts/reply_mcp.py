@@ -4,6 +4,7 @@ import subprocess
 import sys
 import time
 from engine import Store
+from performance_log import summarize
 import reply
 import screen_switch
 
@@ -25,6 +26,8 @@ SPECS = [
     spec('boss_reply_generate', 'Generate one pending request through the cloud HR identity. Does not independently send.',
          {'request_id': {'type': 'string'}}, ['request_id']),
     spec('boss_reply_status', 'Read control, heartbeat, listener health, binding, startup state and queue counts.'),
+    spec('boss_reply_diagnostics', 'Read listener health and bounded phase timing statistics. No page access or message sends.',
+         {'limit': {'type': 'number'}}),
     spec('boss_reply_pending', 'Read pending requests with public evidence from the authorized cloud project.'),
     spec('boss_reply_wait', 'Wait up to 50 seconds for requests or a control change.', {'seconds': {'type': 'number'}}),
     spec('boss_reply_respond', 'Submit one version-bound reply or human handoff.', {
@@ -61,6 +64,7 @@ def call(name, arguments):
         'boss_reply_cloud_catalog': lambda: reply.Cloud(reply.config()).catalog(),
         'boss_reply_generate': lambda request_id: generate(store, request_id),
         'boss_reply_status': lambda: status(store),
+        'boss_reply_diagnostics': lambda limit=250: diagnostics(store, limit),
         'boss_reply_pending': lambda: reply.pending(store),
         'boss_reply_wait': lambda seconds=45: reply.wait(store, seconds),
         'boss_reply_respond': store.respond,
@@ -93,10 +97,19 @@ def generate(store, request_id):
     rows = [r for r in store.pending() if r['request_id'] == request_id]
     if len(rows) != 1:
         raise ValueError('request_not_pending')
-    answer = reply.Cloud(reply.config()).generate(rows[0])
-    result = store.respond(request_id, rows[0]['version'], **answer)
+    request = rows[0]
+    conversation = request['snapshot']['conversation_id']
+    request = dict(request, recent_reply_rounds=store.recent_reply_rounds(conversation),
+                   wechat_already_requested=bool(store.exchange_counts(conversation).get('wechat')),
+                   completed_questions=store.completed_questions(conversation))
+    answer = reply.Cloud(reply.config()).generate(request)
+    if answer['action'] == 'skip':
+        result = store.discard_request(request_id, answer.get('reason') or 'duplicate_reply',
+                                       version=rows[0]['version'])
+    else:
+        result = store.respond(request_id, rows[0]['version'], **answer)
     return {**result, 'origin': 'cloud_api', 'identity': 'hr-sim',
-            'text': answer['text'], 'sources': answer['sources'], 'sent': False}
+            'text': answer.get('text', ''), 'sources': answer.get('sources', []), 'sent': False}
 
 
 def control(store, action):
@@ -135,7 +148,20 @@ def status(store):
         cfg = reply.config()
         binding = cfg.get('binding') or {}
     except (OSError, ValueError):
-        binding = {}
+        cfg, binding = {}, {}
+    if value['control'] == 'stopped':
+        health = 'stopped'
+    elif not value['listener_alive']:
+        health = 'offline'
+    elif value['control'] == 'paused':
+        health = 'paused'
+    elif age is None or age > 60:
+        health = 'heartbeat_delayed'
+    elif value.get('last_error'):
+        health = 'recovering'
+    else:
+        health = 'healthy'
+    value['health'] = health
     value['binding'] = {
         key: binding.get(key)
         for key in ('hwnd', 'pid', 'chat_title')
@@ -149,6 +175,10 @@ def status(store):
             'message': startup.get('message'),
         }
     return value
+
+
+def diagnostics(store, limit=250):
+    return {'listener': status(store), 'performance': summarize(reply.config(), limit)}
 
 
 def start(store, send=True):
@@ -235,7 +265,7 @@ def serve():
         params = message.get('params') or {}
         if method == 'initialize':
             result = {'protocolVersion': '2024-11-05', 'capabilities': {'tools': {}},
-                      'serverInfo': {'name': 'boss-auto-reply', 'version': '0.0.3'}}
+                      'serverInfo': {'name': 'boss-auto-reply', 'version': '0.0.4'}}
         elif method == 'ping':
             result = {}
         elif method == 'tools/list':

@@ -48,16 +48,29 @@ class Preferences:
         same_title = [record for record in records if record.get('boss_title') == boss['title']]
         return dict(same_title[0]) if len(same_title) == 1 else {}
 
-    def update(self, account, boss, cloud_company='', cloud_position='', enabled=False, confirmed=False):
+    def company_aliases(self, account):
+        return dict(self._records(account).get('company_aliases') or {})
+
+    def set_company_alias(self, account, boss_company, cloud_company):
+        if not str(boss_company or '').strip() or not str(cloud_company or '').strip():
+            return
+        aliases = self._records(account).setdefault('company_aliases', {})
+        aliases[str(boss_company).strip()] = str(cloud_company).strip()
+        self._save(self.data)
+
+    def update(self, account, boss, cloud_company='', cloud_position='', enabled=False,
+               confirmed=False, boss_company='', auto_filled=False):
         records = self._records(account).setdefault('records', [])
         records[:] = [record for record in records if record.get('boss_key') != boss['key']]
         records.append({
             'boss_key': boss['key'],
             'boss_title': boss['title'],
+            'boss_company': str(boss_company or '').strip(),
             'cloud_company': cloud_company,
             'cloud_position': cloud_position,
             'enabled': bool(enabled),
             'confirmed': bool(confirmed),
+            'auto_filled': bool(auto_filled),
             'updated_at': datetime.now(timezone.utc).isoformat(),
         })
         self._save(self.data)

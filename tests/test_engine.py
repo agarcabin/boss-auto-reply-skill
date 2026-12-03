@@ -231,28 +231,49 @@ class EngineTests(unittest.TestCase):
         self.assertEqual(self.store.dispatch(r['request_id'], s, sender, True)['state'], 'blocked')
         self.assertEqual(sender.calls, [])
 
-    def test_unknown_send_pauses_and_never_retries(self):
+    def test_unknown_send_keeps_running_and_never_retries(self):
         s, r = self.ready()
         sender = Sender(True)
         self.assertEqual(self.store.dispatch(r['request_id'], s, sender, True)['state'], 'unknown')
-        self.assertEqual(self.store.status()['control'], 'paused')
+        self.assertEqual(self.store.status()['control'], 'running')
         self.assertEqual(self.store.dispatch(r['request_id'], s, sender, True)['state'], 'not_ready')
         self.assertEqual(len(sender.calls), 1)
-        self.assertEqual(self.store.control('resume')['control'], 'running')
         self.store.resolve(r['request_id'], 'not_sent')
-        self.store.control('resume')
         self.assertEqual(self.store.ready(), [])
+        reopened = Store(self.store.path)
+        reopened.recover()
+        self.assertEqual(reopened.queue_unread(s, ['项目A'])['state'], 'cancelled')
+        self.assertEqual(reopened.pending(), [])
 
-    def test_resume_reconciles_unknown_send_against_page(self):
+    def test_resume_does_not_resend_when_page_has_no_receipt_yet(self):
         s, r = self.ready()
         self.store.dispatch(r['request_id'], s, Sender(True), True)
         self.store.control('resume')
-        result = self.store.reconcile_unknown(lambda cid, previous: s, ['项目A'])
-        self.assertEqual(result[0]['state'], 'requeued')
-        self.assertEqual(self.store.pending()[0]['request_id'], r['request_id'])
+        for _ in range(3):
+            result = self.store.reconcile_unknown(lambda cid, previous: s, ['项目A'])
+        self.assertEqual(result[0]['state'], 'needs_human')
+        self.assertEqual(result[0]['sent_segments'], 0)
+        self.assertEqual(self.store.pending(), [])
         self.assertEqual(self.store.status()['counts'].get('unknown'), None)
-        self.store.respond(r['request_id'], r['version'], 'reply', '地点在宁波。')
-        self.assertEqual(len(self.store.ready()), 1)
+        self.assertEqual(self.store.queue_unread(s, ['项目A'])['state'], 'manual')
+        self.assertEqual(self.store.ready(), [])
+
+    def test_unknown_reconcile_retries_then_skips_without_pausing(self):
+        s, r = self.ready()
+        self.store.dispatch(r['request_id'], s, Sender(True), True)
+        reader = lambda cid, previous: s
+        first = self.store.reconcile_unknown(reader, ['项目A'])
+        self.assertEqual(first[0]['state'], 'retry')
+        self.assertEqual(first[0]['attempt'], 1)
+        self.assertEqual(self.store.status()['counts']['unknown'], 1)
+        self.assertEqual(self.store.status()['control'], 'running')
+        second = self.store.reconcile_unknown(reader, ['项目A'])
+        self.assertEqual(second[0]['attempt'], 2)
+        third = self.store.reconcile_unknown(reader, ['项目A'])
+        self.assertEqual(third[0]['state'], 'needs_human')
+        self.assertIsNone(self.store.status()['counts'].get('unknown'))
+        self.assertEqual(self.store.status()['manual_conversations'], 1)
+        self.assertEqual(self.store.status()['control'], 'running')
 
     def test_reconcile_unknown_recognizes_platform_receipt(self):
         s, r = self.ready()
@@ -265,6 +286,73 @@ class EngineTests(unittest.TestCase):
         self.assertEqual(result[0]['message_ids'], ['platform-sent'])
         self.assertEqual(self.store.pending(), [])
 
+    def test_reconcile_unknown_recognizes_quoted_receipt(self):
+        s, r = self.ready()
+        self.store.dispatch(r['request_id'], s, Sender(True), True)
+        sent = copy.deepcopy(s)
+        sent['messages'].append(
+            {'id': 'quoted-sent', 'role': 'recruiter',
+             'text': '测试:\n工作地点呢\n地点需要核实', 'kind': 'text'})
+        result = self.store.reconcile_unknown(lambda cid, previous: sent, ['项目A'])
+        self.assertEqual(result[0]['state'], 'sent')
+        self.assertEqual(result[0]['message_ids'], ['quoted-sent'])
+
+    def test_restart_preserves_candidate_message_received_after_confirmed_send(self):
+        s, r = self.ready()
+        self.store.dispatch(r['request_id'], s, Sender(True), True)
+        reopened = Store(self.store.path)
+        reopened.recover()
+        fresh = copy.deepcopy(s)
+        fresh['messages'].extend([
+            {'id': 'during-send', 'role': 'candidate', 'text': '还有住宿吗'},
+            {'id': 'platform-sent', 'role': 'recruiter', 'text': '地点需要核实'},
+            {'id': 'after-send', 'role': 'candidate', 'text': '几点上班'},
+        ])
+        result = reopened.reconcile_unknown(lambda cid, previous: fresh, ['项目A'])
+        self.assertEqual(result[0]['state'], 'sent')
+        self.assertEqual(reopened.latest_handoff('c1')['question'], '还有住宿吗')
+        self.assertEqual(len(reopened.pending()), 1)
+        queued = reopened.pending()[0]
+        self.assertNotEqual(queued['request_id'], r['request_id'])
+        self.assertEqual(queued['snapshot']['messages'][-1]['id'], 'after-send')
+
+    def test_partial_batch_does_not_resend_after_restart(self):
+        s, r = self.event()
+        self.store.respond(r['request_id'], r['version'], 'reply', '在招。地址在市区。')
+
+        class InterruptedSender:
+            def send_segments(self, snapshot, segments):
+                raise TimeoutError('lost confirmation')
+
+        self.store.dispatch(r['request_id'], s, InterruptedSender(), True)
+        reopened = Store(self.store.path)
+        reopened.recover()
+        fresh = copy.deepcopy(s)
+        fresh['messages'].extend([
+            {'id': 'first-segment', 'role': 'recruiter', 'text': '在招'},
+            {'id': 'new-question', 'role': 'candidate', 'text': '几点上班'},
+        ])
+        for _ in range(3):
+            result = reopened.reconcile_unknown(lambda cid, previous: fresh, ['项目A'])
+        self.assertEqual(result[0]['state'], 'needs_human')
+        self.assertEqual(result[0]['sent_segments'], 1)
+        self.assertEqual(reopened.queue_unread(fresh, ['项目A'])['state'], 'manual')
+        self.assertEqual(reopened.pending(), [])
+
+    def test_pre_submit_change_does_not_pause_other_tasks(self):
+        s, r = self.ready()
+
+        class ChangedBeforeSubmit:
+            def send(self, snapshot, text):
+                raise ValueError('pre_send_context_changed')
+
+        result = self.store.dispatch(r['request_id'], s, ChangedBeforeSubmit(), True)
+        self.assertEqual(result['state'], 'needs_refresh')
+        self.assertEqual(self.store.status()['control'], 'running')
+        s['messages'].append({'id': 'new-question', 'role': 'candidate', 'text': '几点上班'})
+        self.assertEqual(self.store.ingest(s, ['项目A'])['state'], 'pending')
+        self.assertEqual(self.store.ready(), [])
+
     def test_reconcile_unknown_without_page_access_hands_to_human(self):
         s, r = self.ready()
         self.store.dispatch(r['request_id'], s, Sender(True), True)
@@ -273,7 +361,8 @@ class EngineTests(unittest.TestCase):
         def unavailable(cid, previous):
             raise ValueError('bound_chat_or_boss_not_visible')
 
-        result = self.store.reconcile_unknown(unavailable, ['项目A'])
+        for _ in range(3):
+            result = self.store.reconcile_unknown(unavailable, ['项目A'])
         self.assertEqual(result[0]['state'], 'needs_human')
         self.assertEqual(self.store.status()['control'], 'running')
         self.assertEqual(self.store.status()['manual_conversations'], 1)
@@ -300,6 +389,50 @@ class EngineTests(unittest.TestCase):
         s, r = self.ready()
         self.assertEqual(self.store.requeue_current(s, ['项目A'])['state'], 'pending')
         self.assertEqual([x['request_id'] for x in self.store.pending()], [r['request_id']])
+
+    def test_reply_current_clears_all_queued_tasks_and_rejects_late_generation(self):
+        current, old_ready = self.ready()
+        other = snapshot(cid='other', extra=[
+            {'id': 'other2', 'role': 'candidate', 'text': '包吃住吗', 'kind': 'text'}])
+        pending = self.store.queue_unread(other, ['项目A'])
+        self.store.setting('overlay_queue_next', '旧候选人')
+        reset = self.store.request_current_reply()
+        self.assertEqual(reset['cancelled'], 2)
+        self.assertEqual(self.store.ready(), [])
+        self.assertEqual(self.store.pending(), [])
+        self.assertEqual(self.store.setting('overlay_queue_next'), '')
+        with self.assertRaisesRegex(ValueError, 'request_not_pending'):
+            self.store.respond(pending['request_id'], self.store.version(other),
+                               'reply', '旧生成结果')
+        sender = Sender()
+        self.assertEqual(self.store.dispatch(
+            old_ready['request_id'], current, sender, enabled=True)['state'],
+            'not_ready')
+        self.assertEqual(sender.calls, [])
+        self.assertTrue(self.store.consume_current_reply())
+        self.assertFalse(self.store.consume_current_reply())
+        self.assertEqual(self.store.requeue_current(
+            current, ['项目A'], force_reply=True)['state'], 'pending')
+        self.assertEqual(len(self.store.pending()), 1)
+        self.assertEqual(self.store.queue_unread(
+            other, ['项目A'])['state'], 'pending')
+
+    def test_reply_current_reset_preserves_receipts_and_unknown_sends(self):
+        current, ready = self.ready()
+        with self.store.db() as db:
+            db.execute("UPDATE requests SET state='unknown' WHERE id=?",
+                       (ready['request_id'],))
+            db.execute('INSERT INTO receipts VALUES(?,?,?,?)',
+                       ('receipt1', current['conversation_id'], '项目A', 'previous'))
+        self.store.request_current_reply()
+        with self.store.db() as db:
+            self.assertEqual(db.execute(
+                'SELECT state FROM requests WHERE id=?',
+                (ready['request_id'],)).fetchone()['state'], 'unknown')
+            self.assertEqual(db.execute('SELECT count(*) FROM receipts').fetchone()[0], 1)
+        self.assertEqual(self.store.requeue_current(
+            current, ['项目A'], force_reply=True)['reason'],
+            'resolve_unknown_send_first')
 
     def test_forced_reply_works_even_when_our_message_is_last(self):
         s, r = self.ready()
@@ -340,6 +473,89 @@ class EngineTests(unittest.TestCase):
         self.assertEqual(self.store.exchange_kind('c1', '加个微信吧'), 'phone')
         self.store.record_exchange('c1', 'phone')
         self.assertEqual(self.store.exchange_kind('c1', '加个微信吧'), '')
+        self.assertEqual(self.store.fallback_exchange_kind('c2'), 'wechat')
+        self.store.record_exchange('c2', 'wechat')
+        self.assertEqual(self.store.fallback_exchange_kind('c2'), 'phone')
+        self.store.record_exchange('c2', 'phone')
+        self.assertEqual(self.store.fallback_exchange_kind('c2'), '')
+
+    def test_disabled_wechat_button_falls_back_to_phone(self):
+        class Adapter:
+            @staticmethod
+            def exchange_target(kind):
+                return {'state': 'target', 'enabled': False}
+
+        self.assertEqual(
+            self.store.usable_exchange_kind('c1', 'wechat', Adapter()), 'phone')
+        self.store.record_exchange('c1', 'phone')
+        self.assertEqual(
+            self.store.usable_exchange_kind('c1', 'wechat', Adapter()), '')
+
+    def test_multi_question_batch_sends_plain_messages_without_quotes(self):
+        snapshot, _ = self.event()
+        snapshot['messages'].append({'id': 'm3', 'role': 'candidate', 'text': '可以预支工资吗'})
+        self.store.ingest(snapshot, ['项目A'])
+        request = self.store.pending()[0]
+        note = {'question': '可以预支工资吗', 'message_id': 'm3', 'source': 'knowledge_gap'}
+        groups = [
+            {'segments': ['地点在桐乡'], 'answered_questions': [{'question': '工作地点呢', 'message_id': 'm2'}]},
+            {'segments': ['这项我先核实'], 'handoff': note},
+        ]
+        self.store.respond(request['request_id'], request['version'], 'reply',
+                           '地点在桐乡 这项我先核实', segments=['地点在桐乡', '这项我先核实'],
+                           handoff=note, handoffs=[note], items=groups)
+        seen = []
+        class Adapter(MultiSender):
+            def send_many_quoted(self, snapshot, groups, quotes):
+                seen.extend(quotes)
+                return self.send_many(snapshot, groups)
+        result = self.store.dispatch(request['request_id'], snapshot, Adapter(), True)
+        self.assertEqual(result['state'], 'sent')
+        self.assertEqual(seen, [])
+
+    def test_fallback_question_is_settled_only_after_platform_receipt(self):
+        snapshot, pending = self.event()
+        note = {'question': '工作地点呢', 'message_id': 'm2', 'source': 'knowledge_gap'}
+        self.store.respond(pending['request_id'], pending['version'], 'reply',
+                           '我先核实一下', handoff=note)
+        self.assertEqual(self.store.completed_questions('c1'), [])
+        result = self.store.dispatch(pending['request_id'], snapshot, Sender(), True)
+        self.assertEqual(result['state'], 'sent')
+        self.assertEqual(self.store.completed_questions('c1'), [dict(note, fallback=True)])
+        self.assertEqual(self.store.completed_questions('other'), [])
+
+    def test_recent_reply_rounds_require_confirmed_delivery(self):
+        snapshot, pending = self.event()
+        self.store.respond(pending['request_id'], pending['version'], 'reply',
+                           '我先核实，有空也可以问我班次',
+                           handoff={'source': 'knowledge_gap'}, topic_guided=True,
+                           wechat_guided=True)
+        self.assertEqual(self.store.recent_reply_rounds('c1'), [])
+        result = self.store.dispatch(pending['request_id'], snapshot, Sender(), True)
+        self.assertEqual(result['state'], 'sent')
+        self.assertEqual(self.store.recent_reply_rounds('c1'),
+                         [{'includes_fallback': True, 'topic_guided': True,
+                           'wechat_guided': True}])
+        self.assertEqual(self.store.recent_reply_rounds('other'), [])
+
+    def test_fallback_requests_wechat_then_phone_without_contact_words(self):
+        s, r = self.event()
+        fallback = '我去核实一下，确认后回您'
+        handoff = {'source': 'knowledge_gap', 'question': '工作地点呢'}
+        sender = ExchangeSender()
+        self.store.respond(r['request_id'], r['version'], 'reply', fallback, handoff=handoff)
+        self.assertEqual(self.store.dispatch(r['request_id'], s, sender, True)['state'], 'sent')
+        newer = copy.deepcopy(s)
+        newer['messages'].extend([
+            {'id': 'ex-1', 'role': 'recruiter', 'text': fallback, 'kind': 'text'},
+            {'id': 'm9', 'role': 'candidate', 'text': '上班时间呢', 'kind': 'text'},
+        ])
+        self.store.ingest(newer, ['项目A'])
+        request = self.store.pending()[0]
+        self.store.respond(request['request_id'], request['version'], 'reply', '我再问一下经理',
+                           handoff=dict(handoff, question='上班时间呢'))
+        self.assertEqual(self.store.dispatch(request['request_id'], newer, sender, True)['state'], 'sent')
+        self.assertEqual(sender.exchanges, ['wechat', 'phone'])
 
     def test_dispatch_clicks_exchange_after_contact_reply(self):
         s, r = self.event()
@@ -407,7 +623,7 @@ class EngineTests(unittest.TestCase):
             db.execute("UPDATE requests SET state='sending' WHERE id=?", (r['request_id'],))
         self.store.recover()
         self.assertEqual(self.store.status()['counts']['unknown'], 1)
-        self.assertEqual(self.store.status()['control'], 'paused')
+        self.assertEqual(self.store.status()['control'], 'running')
 
     def test_success_requires_new_exact_message_receipt(self):
         s, r = self.ready()
@@ -518,10 +734,17 @@ class EngineTests(unittest.TestCase):
                 cfg['job_aliases'] = {'岗位A': '项目A'}
                 cfg['daily_mapping_file'] = 'a.json'
                 reply.save(reply.STATE / 'config.json', cfg)
+                reply.save_reply_preferences('账号A', '耐心解释',
+                                             '我先问经理。\n\n我去和经理核实。\n我先问经理。')
+                self.assertTrue(reply.refresh_live_settings(cfg))
+                self.assertEqual(cfg['reply_style'], '耐心解释')
+                self.assertEqual(cfg['fallback_replies'], ['我先问经理。', '我去和经理核实。'])
 
                 cfg = reply.switch_account(reply.config(), '账号B')
                 self.assertEqual(cfg['allowed_jobs'], [])
                 self.assertEqual(cfg['job_aliases'], {})
+                self.assertEqual(cfg['reply_style'], '自然亲切')
+                self.assertEqual(len(cfg['fallback_replies']), 3)
                 cfg['allowed_jobs'] = ['项目B']
                 cfg['job_aliases'] = {'岗位B': '项目B'}
                 cfg['daily_mapping_file'] = 'b.json'
@@ -531,6 +754,8 @@ class EngineTests(unittest.TestCase):
                 self.assertEqual(restored['allowed_jobs'], ['项目A'])
                 self.assertEqual(restored['job_aliases'], {'岗位A': '项目A'})
                 self.assertEqual(restored['daily_mapping_file'], 'a.json')
+                self.assertEqual(restored['reply_style'], '耐心解释')
+                self.assertEqual(restored['fallback_replies'], ['我先问经理。', '我去和经理核实。'])
                 saved = reply.load(reply.STATE / 'config.json')
                 self.assertEqual(set(saved['accounts']), {'账号A', '账号B'})
             finally:
@@ -569,6 +794,36 @@ class EngineTests(unittest.TestCase):
             self.assertEqual(cfg['job_enabled'], {'岗位A': True, '岗位B': False})
             self.assertEqual(cfg['enabled_jobs'], ['岗位A'])
             self.assertEqual(cfg['disabled_jobs'], ['岗位B'])
+
+
+    def test_historical_enabled_jobs_are_excluded_from_today_reply_scope(self):
+        from daily import today
+
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            preferences = root / 'preferences.json'
+            mapping = root / 'mapping.json'
+            preferences.write_text(json.dumps({
+                'accounts': {'账号A': {'records': [
+                    {'boss_title': '今日岗位', 'cloud_company': '公司A',
+                     'cloud_position': '职位A', 'enabled': True},
+                    {'boss_title': '历史岗位', 'cloud_company': '公司B',
+                     'cloud_position': '职位B', 'enabled': True},
+                ]}}
+            }, ensure_ascii=False), encoding='utf-8')
+            mapping.write_text(json.dumps({
+                'confirmed': True, 'account': '账号A', 'date': today(),
+                'mappings': [{'title': '今日岗位', 'enabled': True}]
+            }, ensure_ascii=False), encoding='utf-8')
+            cfg = reply.defaults()
+            cfg.update(account='账号A', cloud_mapping_preferences=str(preferences),
+                       daily_mapping_file=str(mapping))
+            reply.sync_job_selection(cfg)
+            self.assertEqual(cfg['job_aliases'], {'今日岗位': '公司A'})
+            self.assertEqual(cfg['allowed_jobs'], ['公司A'])
+            self.assertNotIn('历史岗位', cfg['enabled_jobs'])
+            saved_mapping = json.loads(mapping.read_text(encoding='utf-8'))
+            self.assertEqual(saved_mapping['enabled_jobs'], ['今日岗位'])
 
 
 if __name__ == '__main__':

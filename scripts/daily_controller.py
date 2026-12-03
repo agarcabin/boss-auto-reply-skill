@@ -24,8 +24,7 @@ def verify_profile(cfg):
     last_error = None
     for _ in range(8):
         try:
-            reply.Native(probe).call('prepare_messages')
-            batch = reply.Native(probe).call('scan', deep=False)
+            batch = reply.Native(probe).call('scan', deep=False, recover_unread=False)
             if not batch.get('complete'):
                 raise ValueError('inbox_scan_incomplete')
             cfg = reply.config()
@@ -54,6 +53,8 @@ def verify_draft(cfg):
             reply.save(reply.STATE / 'config.json', cfg)
             return cfg
         except Exception as exc:
+            if str(exc) == 'draft_test_no_read_conversation':
+                raise ValueError('当前列表没有可用于测试输入的已读会话，请在 BOSS「全部」列表中显示一条无红点会话。') from exc
             last_error = exc
             if 'foreground' not in str(exc) and 'focus' not in str(exc):
                 raise
@@ -73,7 +74,7 @@ def consume_start(window, inventory_path):
             prepared = True
             break
         except Exception as exc:
-            if 'bound_chat_or_boss_not_visible' not in str(exc):
+            if not reply.transient_native_error(exc):
                 raise
             if not waiting:
                 save_status(account, 'waiting_for_boss',

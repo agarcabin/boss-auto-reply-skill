@@ -6,6 +6,8 @@ from ctypes import wintypes
 import hashlib
 import json
 from pathlib import Path
+from performance_log import request_context, timed_method, timed_phase
+from reply_records import reply_text_matches
 import random
 import re
 import subprocess
@@ -79,6 +81,28 @@ def recover_inventory_title(accessible_name, trailing_texts):
     if len(candidates) != 1:
         raise ValueError('inventory_title_truncated_unrecoverable')
     return before[:candidates[0]].strip()
+
+
+def parse_job_card_texts(texts):
+    """Parse one Job Management card exposed as ordered accessibility texts."""
+    values = [str(value).strip() for value in (texts or []) if str(value).strip()]
+    if len(values) < 4:
+        return None
+    title = values[0]
+    if not title:
+        return None
+    offset = 1
+    if values[offset] == '集':
+        offset += 1
+    if len(values) <= offset + 2:
+        return None
+    return {
+        'title': title,
+        'company': values[offset],
+        'city': values[offset + 1],
+        'status': 'active' if '开放中' in values else
+                  ('inactive' if '已关闭' in values else 'unknown'),
+    }
 
 
 def classify_message(direct_classes, incoming_classes, outgoing_classes, system_classes):
@@ -155,18 +179,18 @@ def _send_keyboard_records(records):
         raise ValueError('native_keyboard_input_rejected')
 
 
-def click_screen_point(x, y):
-    """Click a verified UIA node center. Used only for native toolbar actions."""
+def click_screen_point(x, y, right=False):
+    """Click the center of a verified native control."""
     user = ctypes.WinDLL('user32', use_last_error=True)
     user.SetCursorPos.argtypes = [ctypes.c_int, ctypes.c_int]
     user.SetCursorPos.restype = wintypes.BOOL
     if not user.SetCursorPos(int(x), int(y)):
         raise ValueError('native_mouse_position_rejected')
     down = _INPUT(type=0)
-    down.mi = _MOUSEINPUT(dx=0, dy=0, mouseData=0, dwFlags=0x0002,
+    down.mi = _MOUSEINPUT(dx=0, dy=0, mouseData=0, dwFlags=0x0008 if right else 0x0002,
                           time=0, dwExtraInfo=0)
     up = _INPUT(type=0)
-    up.mi = _MOUSEINPUT(dx=0, dy=0, mouseData=0, dwFlags=0x0004,
+    up.mi = _MOUSEINPUT(dx=0, dy=0, mouseData=0, dwFlags=0x0010 if right else 0x0004,
                         time=0, dwExtraInfo=0)
     array = (_INPUT * 2)(down, up)
     user.SendInput.argtypes = [wintypes.UINT, ctypes.POINTER(_INPUT), ctypes.c_int]
@@ -196,6 +220,8 @@ def scroll_screen_wheel(x, y, clicks):
 
 def is_exchange_request_text(text):
     text = text or ''
+    if re.match(r'^(?:对方|候选人).{0,16}(?:发送|发给您).{0,5}简历.{0,12}(?:是否同意|是否接收)', text):
+        return True
     if '交换' not in text:
         return False
     if not any(kind in text for kind in ('微信', '电话', '手机', '简历')):
@@ -204,6 +230,12 @@ def is_exchange_request_text(text):
         return False
     return any(marker in text for marker in (
         '请求', '是否同意', '想和您交换', '我想要和您交换', '希望和您交换'))
+
+
+def is_closed_conversation_text(text):
+    return bool(re.match(
+        r'^(?:沟通职位已关闭|沟通已关闭|对方已关闭沟通)',
+        str(text or '').strip()))
 
 
 def _send_unicode_text(value):
@@ -473,7 +505,8 @@ class Bridge:
             time.sleep(.025)
         raise ValueError('native_editor_text_not_verified')
 
-    def type_editor_text(self, value):
+    @timed_method('uia.write_draft')
+    def type_editor_text(self, value, before_write=None):
         if not isinstance(value, str) or not value or len(value) > 1000:
             raise ValueError('reply_text_invalid')
         if value != value.strip() or any(char in value for char in '\r\n\0'):
@@ -481,6 +514,8 @@ class Bridge:
         editor = self.focus_editor()
         if self.editor_text(editor):
             raise ValueError('human_draft_present')
+        if before_write:
+            before_write(editor)
         typed = ''
         for index, char in enumerate(value):
             if foreground_hwnd() != int(self.cfg['binding']['hwnd']):
@@ -492,10 +527,12 @@ class Bridge:
                 self.wait_editor_text(editor, typed)
         return editor
 
-    def clear_editor(self, expected):
+    def clear_editor(self, expected, before_clear=None):
         editor = self.focus_editor()
         if self.editor_text(editor) != expected:
             raise ValueError('draft_changed_refusing_to_clear')
+        if before_clear:
+            before_clear(editor)
         _send_keyboard_records([
             _keyboard_record(wvk=0x11),
             _keyboard_record(wvk=0x41),
@@ -510,6 +547,16 @@ class Bridge:
         if not token:
             raise ValueError('native_selector_not_configured')
         required = set(token.split())
+        # UIA property lookup is much cheaper than materializing every
+        # descendant. Full class strings (for example the list container) still
+        # work; multi-class tokens fall back when BOSS adds extra state classes.
+        try:
+            found = self.exact_class_elements(root, token)
+            result = [found.GetElement(i) for i in range(found.Length)]
+        except Exception:
+            result = None
+        if result:
+            return [n for n in result if not visible or not n.CurrentIsOffscreen]
         return [n for n in self.all(root) if required.issubset(set(n.CurrentClassName.split()))
                 and (not visible or not n.CurrentIsOffscreen)]
 
@@ -518,18 +565,24 @@ class Bridge:
         if not nodes:
             # Chromium may expose a virtual list container through element
             # ancestry while omitting it from Document.FindAll descendants.
+            # Walk the tree once instead of climbing ten parents for every node.
             required = set(token.split())
             candidates = {}
-            for node in self.all(root):
-                parent = node
-                for _ in range(10):
+            stack = [root]
+            while stack:
+                node = stack.pop()
+                if (required.issubset(set(node.CurrentClassName.split()))
+                        and (not visible or not node.CurrentIsOffscreen)):
+                    candidates[self.rid(node)] = node
+                try:
+                    child = self.walker.GetFirstChildElement(node)
+                except Exception:
+                    child = None
+                while child:
+                    stack.append(child)
                     try:
-                        parent = self.walker.GetParentElement(parent)
+                        child = self.walker.GetNextSiblingElement(child)
                     except Exception:
-                        break
-                    if (required.issubset(set(parent.CurrentClassName.split()))
-                            and (not visible or not parent.CurrentIsOffscreen)):
-                        candidates[self.rid(parent)] = parent
                         break
             nodes = list(candidates.values())
         if len(nodes) != 1:
@@ -849,12 +902,13 @@ class Bridge:
     def confirm_exchange_dialog(self, label):
         """BOSS asks 确定与对方交换微信/电话吗？ before sending the request."""
         texts = {
-            '换微信': '确定与对方交换微信吗？',
-            '换电话': '确定与对方交换电话吗？',
-            '求简历': '确定与对方交换简历吗？',
+            '换微信': ('确定与对方交换微信吗？',),
+            '换电话': ('确定与对方交换电话吗？', '确定与对方交换手机吗？',
+                       '确定与对方交换手机号吗？'),
+            '求简历': ('确定与对方交换简历吗？',),
         }
-        dialog_text = texts.get(label)
-        if not dialog_text:
+        dialog_texts = texts.get(label)
+        if not dialog_texts:
             return None
         for _ in range(8):
             time.sleep(.25)
@@ -862,7 +916,8 @@ class Bridge:
                 root = self.bound()
             except Exception:
                 continue
-            dialog = [n for n in self.find_all_named(root, dialog_text)
+            dialog = [n for text in dialog_texts
+                      for n in self.find_all_named(root, text)
                       if not n.CurrentIsOffscreen]
             if not dialog:
                 continue
@@ -1126,11 +1181,73 @@ class Bridge:
         return {'source': 'native_uia', 'account': account, 'complete': True, 'jobs': jobs,
                 'daily_dropdown_count': len(discovered)}
 
+    def job_companies(self, timeout=15):
+        """Read company names from visible Job Management cards."""
+        deadline = time.monotonic() + timeout
+        last_error = None
+        while True:
+            try:
+                root = self.bound()
+                if '/web/chat/job/list' not in self.url(root):
+                    self.named_action(root, '职位管理')
+                    self.wait_url('/web/chat/job/list', timeout=3)
+                cards = {}
+                for node in self.all(root):
+                    if (node.CurrentControlType != 50007
+                            or 'job-item-container' not in node.CurrentClassName.split()
+                            or node.CurrentIsOffscreen):
+                        continue
+                    parsed = parse_job_card_texts(self.child_texts(node))
+                    if not parsed:
+                        continue
+                    previous = cards.get(parsed['title'])
+                    if previous is None or (previous.get('status') != 'active'
+                                            and parsed.get('status') == 'active'):
+                        cards[parsed['title']] = parsed
+                if cards:
+                    return {'source': 'native_uia_job_management',
+                            'complete': True, 'jobs': list(cards.values())}
+            except Exception as exc:
+                last_error = exc
+            if time.monotonic() >= deadline:
+                raise ValueError('job_management_cards_not_readable:' + str(last_error or ''))
+            time.sleep(.3)
+
+    def conversation_job_title(self, root):
+        p = self.cfg['profile']
+        try:
+            return self.single_text(root, p['job_class'], 'job_title_not_unique')
+        except ValueError as exc:
+            if str(exc) != 'native_control_not_unique:' + p['job_class']:
+                raise
+            if self.nodes(root, p['job_class'], visible=True):
+                raise
+        scope = self.one(root, p['message_root_class'], visible=True)
+        titles = set()
+        for card in self.nodes(scope, 'message-card-top-title'):
+            name = (card.CurrentName or '').strip()
+            match = re.fullmatch(r'(?:(?:\d{4}年)?\d{1,2}月\d{1,2}日\s*)?沟通的职位\s*[-－—：:]\s*(.+)', name)
+            if match:
+                titles.add(match[1].strip())
+        if len(titles) != 1:
+            raise ValueError('job_title_not_unique')
+        return titles.pop()
+
     def selected(self, root):
         p = self.cfg['profile']
+        # The selected wrapper already exposes the active row. Reading every
+        # sidebar row here made each full snapshot pay for the entire list.
+        wrapper = self.visible_selected_wrapper(root)
+        if wrapper is not None:
+            fields = self.contact_fields(wrapper)
+            header_name = self.single_text(root, p['name_class'], 'candidate_name_not_unique')
+            header_job = self.conversation_job_title(root)
+            if (fields['candidate_name'] == header_name
+                    and fields['job_title'] == header_job):
+                return wrapper
         rows = self.nodes(self.one(root, p['list_class'], visible=True), p['item_class'])
         header_name = self.single_text(root, p['name_class'], 'candidate_name_not_unique')
-        header_job = self.single_text(root, p['job_class'], 'job_title_not_unique')
+        header_job = self.conversation_job_title(root)
         selected = []
         for row in rows:
             try:
@@ -1154,8 +1271,27 @@ class Bridge:
             self.rid(node), name,
         ])[:32]
 
+    def message_role(self, message):
+        p = self.cfg['profile']
+        direct = []
+        child = self.walker.GetFirstChildElement(message)
+        while child:
+            direct.append(child.CurrentClassName)
+            child = self.walker.GetNextSiblingElement(child)
+        return classify_message(direct, p['incoming_classes'], p['outgoing_classes'],
+                                p.get('system_classes', []))
+
+    def message_body(self, message):
+        boxes = self.nodes(message, self.cfg['profile']['message_text_class'])
+        if len(boxes) != 1:
+            return ''
+        return '\n'.join(self.text_values(boxes[0], excluded=_MESSAGE_METADATA)).strip()
+
+    @timed_method('uia.snapshot')
     def snapshot(self, allow_unmapped=False):
         root, p = self.bound(), self.cfg['profile']
+        if self.conversation_closed(root):
+            raise ValueError('conversation_closed')
         if not allow_unmapped and (not p.get('verified') or not p.get('stable_ids_verified')):
             raise ValueError('native_calibration_required')
         row = self.selected(root)
@@ -1164,14 +1300,17 @@ class Bridge:
         header = self.single_text(root, p['name_class'], 'candidate_header_not_unique')
         if not name or name != header:
             raise ValueError('candidate_header_not_matched')
-        title = self.single_text(root, p['job_class'], 'job_header_not_unique')
+        title = self.conversation_job_title(root)
         project = self.cfg.get('job_aliases', {}).get(title)
+        job_recruiting_active = False
         if project in self.cfg.get('allowed_jobs', []):
             from daily import current_mapping, resolve_job
             mapping = current_mapping(Path(self.cfg['state_dir']), self.cfg['account'])
-            if not mapping or resolve_job(mapping, title)['cloud_project'] != project:
+            mapped_job = resolve_job(mapping, title) if mapping else None
+            if not mapped_job or mapped_job['cloud_project'] != project:
                 raise ValueError('daily_mapping_expired_or_changed')
-            knowledge_position = resolve_job(mapping, title)['cloud_position']
+            knowledge_position = mapped_job['cloud_position']
+            job_recruiting_active = mapped_job.get('status') == 'active' and bool(mapped_job.get('status_evidence'))
             mapping_hash = hash_value(mapping)
         elif allow_unmapped:
             project = 'native-test'
@@ -1180,16 +1319,8 @@ class Bridge:
         else:
             raise ValueError('job_not_mapped')
         scope = self.one(root, p['message_root_class'], visible=True)
-        records = []
-        for message in self.nodes(scope, p['message_class']):
-            direct = []
-            child = self.walker.GetFirstChildElement(message)
-            while child:
-                direct.append(child.CurrentClassName)
-                child = self.walker.GetNextSiblingElement(child)
-            role = classify_message(direct, p['incoming_classes'], p['outgoing_classes'],
-                                    p.get('system_classes', []))
-            records.append((role, message))
+        records = [(self.message_role(message), message)
+                   for message in self.nodes(scope, p['message_class'])]
         first_system = next((index for index, (role, _) in enumerate(records) if role == 'system'), None)
         # The first native job card marks the start of this conversation. Earlier
         # text is account-operation chrome such as "沟通钥匙" consumption.
@@ -1214,22 +1345,11 @@ class Bridge:
                 if message.CurrentIsOffscreen:
                     continue
                 raise ValueError('message_direction_unknown')
-            text_boxes = self.nodes(message, p['message_text_class'])
-            values = []
-            if len(text_boxes) == 1:
-                values = self.text_values(text_boxes[0], excluded=_MESSAGE_METADATA)
-            if not values:
+            text = self.message_body(message)
+            if not text:
                 if message.CurrentIsOffscreen:
                     continue
-                # Image, file or platform card: remember that the latest
-                # visible event is not text so the conversation goes to a
-                # human without blocking every other conversation.
-                non_text_last = True
-                non_text_node = message
-                non_text_role = role
-                continue
-            text = '\n'.join(values).strip()
-            if not text:
+                # A visible attachment still counts as the latest event.
                 non_text_last = True
                 non_text_node = message
                 non_text_role = role
@@ -1249,6 +1369,8 @@ class Bridge:
             else:
                 raise ValueError('no_readable_dialogue')
         return {'conversation_id': self.contact_id(fields, row=row), 'candidate_name': name, 'job_id': project,
+                'candidate_gender': self.candidate_gender(root),
+                'job_recruiting_active': job_recruiting_active,
                 'knowledge_position': knowledge_position, 'mapping_hash': mapping_hash,
                 'job_title': title, 'messages': messages,
                 'non_text_last': non_text_last,
@@ -1257,7 +1379,23 @@ class Bridge:
                 'identity_verified': True, 'identity_scope': 'logical_name_job_and_runtime_messages',
                 'complete': True}
 
-    def listing_records(self):
+    def candidate_gender(self, root):
+        try:
+            name = self.one(root, self.cfg['profile']['name_class'], visible=True)
+            header = self.walker.GetParentElement(name)
+            labels = {'男': 'male', '男性': 'male', '性别：男': 'male',
+                      '女': 'female', '女性': 'female', '性别：女': 'female'}
+            values = {labels[node.CurrentName.strip()] for node in self.all(header)
+                      if not node.CurrentIsOffscreen and node.CurrentName.strip() in labels}
+            return next(iter(values)) if len(values) == 1 else ''
+        except Exception:
+            return ''
+
+    def contact_has_unread(self, row, fields):
+        token = self.cfg['profile'].get('unread_class')
+        return bool(fields['unread'] or (token and self.nodes(row, token)))
+
+    def listing_records(self, visible_only=False):
         p = self.cfg['profile']
         last_error = None
         listing = None
@@ -1274,26 +1412,30 @@ class Bridge:
         if listing is None:
             raise last_error
         records = []
-        for row in self.nodes(listing, p['item_class']):
+        for row in self.nodes(listing, p['item_class'], visible=visible_only):
             try:
                 fields = self.contact_fields(row)
             except ValueError:
                 raise ValueError('inbox_row_not_readable')
-            unread = bool(fields['unread'])
-            if p.get('unread_class') and self.nodes(row, p['unread_class']):
-                unread = True
-            records.append({'fields': fields, 'unread': unread, 'runtime': self.rid(row),
+            records.append({'fields': fields, 'unread': self.contact_has_unread(row, fields),
+                            'runtime': self.rid(row),
                             'visible': not row.CurrentIsOffscreen})
         return records
 
-    def scan(self, deep=False):
+    def inbox_counts(self):
+        records = self.listing_records(visible_only=True)
+        return {'visible_conversation_count': len(records),
+                'visible_unread_conversation_count': sum(record['unread'] for record in records),
+                'menu_unread_count': self.menu_unread_count()}
+
+    def scan(self, deep=False, recover_unread=True):
         root, p = self.bound(), self.cfg['profile']
         if not p.get('verified'):
             raise ValueError('native_calibration_required')
         editors = self.nodes(root, p['editor_class'], visible=True)
-        if len(editors) == 1 and self.editor_text(editors[0]):
+        if recover_unread and len(editors) == 1 and self.editor_text(editors[0]):
             raise ValueError('human_draft_present')
-        records = self.listing_records()
+        records = self.listing_records(visible_only=not recover_unread)
         ids, unread = [], []
         for record in records:
             fields = record['fields']
@@ -1301,7 +1443,7 @@ class Bridge:
             ids.append(cid)
             if record['unread']:
                 unread.append(cid)
-        if not unread:
+        if recover_unread and not unread:
             badge = self.menu_unread_count(root)
             if badge:
                 # The list may be scrolled below the red dots. Reset it to the
@@ -1339,10 +1481,17 @@ class Bridge:
                     pass
         if len(ids) != len(set(ids)):
             raise ValueError('contact_identity_collision')
+        unread_set = set(unread)
+        contacts = {
+            cid: {key: record['fields'][key] for key in ('candidate_name', 'job_title')}
+            for cid, record in zip(ids, records) if cid in unread_set
+        }
         return {'complete': True, 'scan_scope': 'loaded_sidebar_window',
-                'conversation_ids': ids, 'unread_ids': unread,
+                'conversation_ids': ids, 'unread_ids': unread, 'unread_contacts': contacts,
                 'loaded_conversation_count': len(ids),
-                'visible_conversation_count': sum(record['visible'] for record in records)}
+                'visible_conversation_count': sum(record['visible'] for record in records),
+                'visible_unread_conversation_count': sum(
+                    record['visible'] and record['unread'] for record in records)}
 
     def menu_unread_count(self, root=None):
         root = root or self.bound()
@@ -1354,7 +1503,7 @@ class Bridge:
                 if node.CurrentIsOffscreen:
                     continue
                 match = re.fullmatch(
-                    r'消息\s*(\d+)', (node.CurrentName or '').strip())
+                    r'消息\s*(\d+)\+?', (node.CurrentName or '').strip())
                 if match:
                     return int(match.group(1))
         except Exception:
@@ -1372,13 +1521,21 @@ class Bridge:
         found.sort(key=lambda n: n.CurrentBoundingRectangle.top, reverse=True)
         return self.click_node_center(found[0])
 
-    def read(self, cid, candidate_name=None, job_title=None):
+    def read(self, cid, candidate_name=None, job_title=None, restore_all=False):
         root, p = self.bound(), self.cfg['profile']
         editors = self.nodes(root, p['editor_class'], visible=True)
         if len(editors) > 1:
             raise ValueError('editor_not_unique')
         if len(editors) == 1 and self.editor_text(editors[0]):
             raise ValueError('human_draft_present')
+        if restore_all and any(self.text_values(node)[:1] == ['未读'] for node in
+                               self.nodes(root, 'chat-label-item selected', visible=True)):
+            self.click_list_tab('全部')
+            time.sleep(.7)
+            root = self.bound()
+            editors = self.nodes(root, p['editor_class'], visible=True)
+            if len(editors) > 1 or (editors and self.editor_text(editors[0])):
+                raise ValueError('editor_not_unique' if len(editors) > 1 else 'human_draft_present')
         rows = self.nodes(self.one(root, p['list_class'], visible=True), p['item_class'])
         matches = []
         for row in rows:
@@ -1410,7 +1567,7 @@ class Bridge:
                         return result
                 except ValueError as exc:
                     last_error = exc
-                    if 'job_not_mapped' in str(exc):
+                    if 'job_not_mapped' in str(exc) or 'conversation_closed' in str(exc):
                         raise
                 if time.monotonic() >= deadline:
                     break
@@ -1426,6 +1583,231 @@ class Bridge:
             raise ValueError('conversation_not_opened')
         return result
 
+    def exact_class_elements(self, root, token):
+        return root.FindAll(4, self.uia.CreatePropertyCondition(30012, token))
+
+    def visible_selected_wrapper(self, root):
+        wrappers = self.exact_class_elements(root, self.cfg['profile']['item_class'])
+        selected = []
+        for i in range(wrappers.Length):
+            row = wrappers.GetElement(i)
+            if row.CurrentIsOffscreen:
+                continue
+            child = self.walker.GetFirstChildElement(row)
+            if child and {'geek-item', 'selected'}.issubset(child.CurrentClassName.split()):
+                selected.append(row)
+        return selected[0] if len(selected) == 1 else None
+
+    @timed_method('uia.watch_current')
+    def watch_current(self):
+        root = self.bound()
+        p = self.cfg['profile']
+        row = self.visible_selected_wrapper(root)
+        headers = self.exact_class_elements(root, p['name_class'])
+        editors = self.exact_class_elements(root, p['editor_class'])
+        messages = self.exact_class_elements(root, p['message_class'])
+        if row is None or headers.Length != 1 or editors.Length != 1 or not messages.Length:
+            return {'state': 'unavailable'}
+        header, editor = headers.GetElement(0), editors.GetElement(0)
+        if header.CurrentIsOffscreen or editor.CurrentIsOffscreen:
+            return {'state': 'unavailable'}
+        fields = self.contact_fields(row)
+        if ''.join(self.text_values(header)) != fields['candidate_name']:
+            return {'state': 'unavailable'}
+        cid = self.contact_id(fields, row=row)
+        last = messages.GetElement(messages.Length - 1)
+        pane = self.walker.GetParentElement(last)
+        if (not pane or 'conversation-message' not in pane.CurrentClassName.split()
+                or self.rid(self.walker.GetLastChildElement(pane)) != self.rid(last)):
+            return {'state': 'unavailable'}
+        pane_id = self.rid(pane)
+        tail = []
+        for i in range(max(0, messages.Length - 4), messages.Length):
+            message = messages.GetElement(i)
+            if self.rid(self.walker.GetParentElement(message)) != pane_id:
+                return {'state': 'unavailable'}
+            # Include visible file/card/status text as well as normal message bodies.
+            body = self.message_body(message) or ' '.join(self.text_values(message))
+            tail.append((self.rid(message), self.message_role(message), body))
+        fingerprint = hash_value((cid, pane_id, messages.Length, tail, self.editor_text(editor)))
+        return {'state': 'watch', 'conversation_id': cid, 'fingerprint': fingerprint}
+
+    @timed_method('uia.receipt_preview')
+    def receipt_preview(self, before, text):
+        """Return a receipt only for an exact, unambiguous tail append."""
+        if not before['messages'] or before.get('non_text_last'):
+            return None
+        root = self.bound()
+        p = self.cfg['profile']
+        row = self.visible_selected_wrapper(root)
+        if row is None:
+            return None
+        fields = self.contact_fields(row)
+        if (self.contact_id(fields, row=row) != before['conversation_id']
+                or fields['candidate_name'] != before.get('candidate_name')
+                or fields['job_title'] != before.get('job_title')):
+            return None
+        headers = self.exact_class_elements(root, p['name_class'])
+        editors = self.exact_class_elements(root, p['editor_class'])
+        if headers.Length != 1 or editors.Length != 1:
+            return None
+        header, editor = headers.GetElement(0), editors.GetElement(0)
+        if (header.CurrentIsOffscreen or editor.CurrentIsOffscreen
+                or ''.join(self.text_values(header)) != before.get('candidate_name')
+                or self.editor_text(editor).strip()):
+            return None
+        known_tail = before['messages'][-2:]
+        nodes = self.exact_class_elements(root, p['message_class'])
+        length = len(known_tail) + 1
+        if nodes.Length < length:
+            return None
+        sample = [nodes.GetElement(i) for i in range(nodes.Length - length, nodes.Length)]
+        pane = self.walker.GetParentElement(sample[-1])
+        if (not pane or 'conversation-message' not in pane.CurrentClassName.split()
+                or self.rid(self.walker.GetLastChildElement(pane)) != self.rid(sample[-1])):
+            return None
+        for node, expected in zip(sample, [*known_tail, {'role': 'recruiter', 'text': text}]):
+            if self.rid(self.walker.GetParentElement(node)) != self.rid(pane):
+                return None
+            role, body = self.message_role(node), self.message_body(node)
+            if (role != expected['role'] or not body
+                    or not reply_text_matches(body, expected['text'])):
+                return None
+            message_id = self.identity(node, body)
+            if 'id' in expected and expected['id'] != message_id:
+                return None
+        if sample[-1].CurrentIsOffscreen or any(m['id'] == message_id for m in before['messages']):
+            return None
+        return {'id': message_id, 'role': 'recruiter', 'text': body, 'kind': 'text'}
+
+    def await_send_receipt(self, before, text):
+        with timed_phase(getattr(self, 'cfg', {}), 'uia.verify_receipt') as event:
+            return self._await_send_receipt(before, text, event)
+
+    def _await_send_receipt(self, before, text, event):
+        for _ in range(2):
+            time.sleep(.25)
+            try:
+                sent = self.receipt_preview(before, text)
+            except Exception:
+                break
+            if sent:
+                event['route'] = 'tail'
+                return sent, dict(before, messages=[*before['messages'], sent], draft='')
+        event['route'] = 'full_snapshot'
+        old_ids = {message['id'] for message in before['messages']}
+        last_error = None
+        for _ in range(8):
+            time.sleep(.25)
+            try:
+                current = self.snapshot()
+            except Exception as exc:
+                last_error = exc
+                continue
+            if current['conversation_id'] != before['conversation_id'] and any(
+                    current.get(key) != before.get(key) for key in ('candidate_name', 'job_title', 'job_id')):
+                raise ValueError('conversation_changed_after_send')
+            sent = [m for m in current['messages'] if m['id'] not in old_ids
+                    and m['role'] == 'recruiter' and reply_text_matches(m['text'], text)]
+            if len(sent) == 1 and not current['draft'].strip():
+                return sent[0], current
+        if last_error is not None:
+            raise last_error
+        raise ValueError('send_result_unknown')
+
+    def quote_preview(self):
+        root = self.bound()
+        matches = self.exact_class_elements(root, 'quote-message-text')
+        visible = []
+        for i in range(matches.Length):
+            node = matches.GetElement(i)
+            if node.CurrentIsOffscreen:
+                continue
+            # Quoted message bubbles in the transcript use the same
+            # quote-message-text class, but only a quote inside the editor is a
+            # pending quote. Scoping to conversation-editor avoids treating a
+            # visible quoted message as a human draft.
+            parent = self.walker.GetParentElement(node)
+            while parent is not None:
+                classes = (parent.CurrentClassName or '').split()
+                if 'conversation-editor' in classes:
+                    visible.append(node)
+                    break
+                if 'conversation-message' in classes:
+                    break
+                parent = self.walker.GetParentElement(parent)
+        if not visible:
+            return None
+        if len(visible) != 1:
+            raise ValueError('human_quote_present')
+        return ' '.join(self.text_values(visible[0])).strip()
+
+    def clear_verified_quote(self, expected_text):
+        if self.quote_preview() != expected_text:
+            return
+        controls = self.exact_class_elements(self.bound(), 'iboss-close quote-message-close')
+        if controls.Length == 1 and not controls.GetElement(0).CurrentIsOffscreen:
+            self.click_node_center(controls.GetElement(0))
+
+    @timed_method('uia.quote')
+    def prepare_quote(self, snapshot, message_id):
+        if self.quote_preview() is not None:
+            raise ValueError('human_quote_present')
+        target = next((m for m in snapshot['messages']
+                       if m['id'] == message_id and m['role'] == 'candidate'), None)
+        if target is None or foreground_hwnd() != int(self.cfg['binding']['hwnd']):
+            return None
+        p = self.cfg['profile']
+        messages = self.exact_class_elements(self.bound(), p['message_class'])
+        matches = []
+        for i in range(messages.Length):
+            node = messages.GetElement(i)
+            if node.CurrentIsOffscreen or self.identity(node, target['text']) != message_id:
+                continue
+            if self.message_role(node) == 'candidate' and self.message_body(node) == target['text']:
+                matches.append(node)
+        if len(matches) != 1:
+            return None
+        boxes = self.exact_class_elements(matches[0], p['message_text_class'])
+        if boxes.Length != 1:
+            return None
+        rect = boxes.GetElement(0).CurrentBoundingRectangle
+        if rect.right <= rect.left or rect.bottom <= rect.top:
+            return None
+        if foreground_hwnd() != int(self.cfg['binding']['hwnd']):
+            return None
+        click_screen_point((rect.left + rect.right) // 2, (rect.top + rect.bottom) // 2, right=True)
+        deadline = time.monotonic() + 1.0
+        while time.monotonic() < deadline:
+            time.sleep(.1)
+            labels = []
+            for item in self.all(self.bound()):
+                if item.CurrentIsOffscreen or (item.CurrentName or '').strip() != '引用':
+                    continue
+                parent = self.walker.GetParentElement(item)
+                menu = self.walker.GetParentElement(parent) if parent else None
+                if parent and 'panel-list' in parent.CurrentClassName.split() and menu and (
+                        'context-menu' in menu.CurrentClassName.split()):
+                    labels.append(item)
+            if len(labels) == 1:
+                self.click_node_center(labels[0])
+                break
+        else:
+            _send_keyboard_records([_keyboard_record(0x1B), _keyboard_record(0x1B, flags=2)])
+            if self.quote_preview() is not None:
+                raise ValueError('quote_preview_unverified')
+            return None
+        expected = ' '.join(target['text'].split())
+        deadline = time.monotonic() + 1.0
+        while time.monotonic() < deadline:
+            time.sleep(.1)
+            preview = self.quote_preview()
+            if preview is not None:
+                if ' '.join(preview.split()) != expected:
+                    raise ValueError('quote_preview_unverified')
+                return preview
+        raise ValueError('quote_preview_unverified')
+
     def send(self, expected, text):
         from engine import Store
         p = self.cfg['profile']
@@ -1434,41 +1816,24 @@ class Bridge:
         before = self.snapshot()
         if Store.version(before) != Store.version(expected) or before['draft'].strip():
             raise ValueError('pre_send_context_changed')
+        if self.quote_preview() is not None:
+            raise ValueError('human_quote_present')
         self.type_editor_text(text)
         fresh = self.snapshot()
         comparison = dict(fresh, draft='')
-        if Store.version(comparison) != Store.version(expected) or fresh['draft'] != text:
-            raise ValueError('context_changed_during_typing')
+        if (Store.version(comparison) != Store.version(expected) or fresh['draft'] != text
+                or self.quote_preview() is not None):
+            self.abort_before_submit(fresh, expected, text, prior_submit=False)
         send_token = p.get('send_class') or p.get('send_name') or ''
         send_nodes = self.nodes(self.bound(), send_token, visible=True)
         if len(send_nodes) != 1 or not send_nodes[0].CurrentIsEnabled:
             raise ValueError('send_control_not_unique')
-        self.invoke(send_nodes[0])
-        old_ids = {m['id'] for m in expected['messages']}
-        last_error = None
-        for _ in range(24):
-            time.sleep(.25)
-            try:
-                current = self.snapshot()
-            except Exception as exc:
-                # Chromium can briefly invalidate UIA objects while the list
-                # refreshes after submit. Keep polling before declaring unknown.
-                last_error = exc
-                continue
-            if current['conversation_id'] != expected['conversation_id']:
-                if (current.get('candidate_name') != expected.get('candidate_name')
-                        or current.get('job_title') != expected.get('job_title')
-                        or current.get('job_id') != expected.get('job_id')):
-                    raise ValueError('conversation_changed_after_send')
-            sent = [m for m in current['messages'] if m['id'] not in old_ids and m['role'] == 'recruiter' and m['text'] == text]
-            if len(sent) == 1 and not current['draft'].strip():
-                return {'state': 'sent', 'conversation_id': expected['conversation_id'],
-                        'job_id': expected['job_id'],
-                        'message_id': sent[0]['id'], 'text': text,
-                        'selection_cleared': False, 'selection_kept': True}
-        if last_error is not None:
-            raise last_error
-        raise ValueError('send_result_unknown')
+        with timed_phase(self.cfg, 'uia.submit'):
+            self.invoke(send_nodes[0])
+        sent, _ = self.await_send_receipt(fresh, text)
+        return {'state': 'sent', 'conversation_id': expected['conversation_id'],
+                'job_id': expected['job_id'], 'message_id': sent['id'], 'text': text,
+                'selection_cleared': False, 'selection_kept': True}
 
     def clear_selection(self):
         try:
@@ -1500,7 +1865,7 @@ class Bridge:
             return {'state': 'selection_clear_unconfirmed',
                     'error': str(exc) or type(exc).__name__}
 
-    def send_segments(self, expected, segments):
+    def send_segments(self, expected, segments, quote_id=None):
         from engine import Store
         p = self.cfg['profile']
         if not p.get('send_verified') and not p.get('first_send_verification_required'):
@@ -1517,7 +1882,12 @@ class Bridge:
         current = expected
         message_ids = []
         texts = []
-        for text in segments:
+        for index, text in enumerate(segments):
+            quote = self.prepare_quote(current, quote_id) if index == 0 and quote_id else None
+            if quote is None and self.quote_preview() is not None:
+                if message_ids:
+                    raise ValueError('context_changed_between_reply_segments')
+                raise ValueError('human_quote_present')
             self.type_editor_text(text)
             typed = self.snapshot()
             comparison = dict(typed, draft='')
@@ -1525,42 +1895,22 @@ class Bridge:
                 comparison.get('candidate_name') == current.get('candidate_name')
                 and comparison.get('job_title') == current.get('job_title')
                 and comparison.get('job_id') == current.get('job_id'))
-            if not same_thread or Store.version(dict(comparison, conversation_id=current['conversation_id'])) != Store.version(current) or typed['draft'] != text:
-                raise ValueError('context_changed_during_typing')
+            if (not same_thread or Store.version(dict(comparison, conversation_id=current['conversation_id'])) != Store.version(current)
+                    or typed['draft'] != text or self.quote_preview() != quote):
+                if same_thread and typed['conversation_id'] == current['conversation_id'] and quote is not None:
+                    self.clear_verified_quote(quote)
+                self.abort_before_submit(typed, current, text, prior_submit=bool(message_ids))
             send_token = p.get('send_class') or p.get('send_name') or ''
             send_nodes = self.nodes(self.bound(), send_token, visible=True)
             if len(send_nodes) != 1 or not send_nodes[0].CurrentIsEnabled:
                 raise ValueError('send_control_not_unique')
-            self.invoke(send_nodes[0])
-            old_ids = {m['id'] for m in typed['messages']}
-            last_error = None
-            sent = None
-            last_snapshot = None
-            for _ in range(24):
-                time.sleep(.25)
-                try:
-                    last_snapshot = self.snapshot()
-                except Exception as exc:
-                    last_error = exc
-                    continue
-                if last_snapshot['conversation_id'] != current['conversation_id']:
-                    if (last_snapshot.get('candidate_name') != current.get('candidate_name')
-                            or last_snapshot.get('job_title') != current.get('job_title')
-                            or last_snapshot.get('job_id') != current.get('job_id')):
-                        raise ValueError('conversation_changed_after_send')
-                candidates = [
-                    m for m in last_snapshot['messages']
-                    if m['id'] not in old_ids and m['role'] == 'recruiter'
-                    and m['text'] == text]
-                if len(candidates) == 1 and not last_snapshot['draft'].strip():
-                    sent = candidates[0]
-                    break
-            if sent is None:
-                if last_error is not None:
-                    raise last_error
-                raise ValueError('send_result_unknown')
+            with timed_phase(self.cfg, 'uia.submit', segment=index + 1):
+                self.invoke(send_nodes[0])
+            sent, last_snapshot = self.await_send_receipt(typed, text)
             message_ids.append(sent['id'])
             texts.append(text)
+            if index + 1 < len(segments):
+                self.verify_batch_continuation(current, last_snapshot, [sent['id']])
             current = dict(last_snapshot, draft='')
             time.sleep(random.uniform(.35, .8))
         return {
@@ -1608,15 +1958,58 @@ class Bridge:
                         'selection_cleared': False, 'selection_kept': True}
         raise ValueError('send_result_unknown')
 
-    def draft_test(self, text, clear=True):
-        if self.editor_text():
+    def open_read_calibration_chat(self):
+        p = self.cfg['profile']
+        root = self.bound()
+        editors = self.nodes(root, p['editor_class'], visible=True)
+        if len(editors) > 1:
+            raise ValueError('editor_not_unique')
+        if editors and self.editor_text(editors[0]):
             raise ValueError('human_draft_present')
-        editor = self.type_editor_text(text)
+        listing = self.one(root, p['list_class'], visible=True)
+        for row in self.nodes(listing, p['item_class'], visible=True):
+            try:
+                fields = self.contact_fields(row)
+            except ValueError:
+                continue
+            if self.contact_has_unread(row, fields) or is_closed_conversation_text(fields['preview']):
+                continue
+            conversation_id = self.contact_id(fields, row=row)
+            self.invoke(row)
+            return conversation_id
+        raise ValueError('draft_test_no_read_conversation')
+
+    def draft_test(self, text, clear=True):
+        conversation_id = self.open_read_calibration_chat()
+
+        def verify_target(editor=None):
+            root = self.bound()
+            row = self.selected(root)
+            fields = self.contact_fields(row)
+            if (self.contact_id(fields, row=row) != conversation_id
+                    or self.contact_has_unread(row, fields) or self.conversation_closed(root)):
+                raise ValueError('draft_test_conversation_changed')
+            if editor is not None:
+                current = self.one(root, self.cfg['profile']['editor_class'], visible=True)
+                if self.rid(editor) != self.rid(current):
+                    raise ValueError('draft_test_editor_changed')
+
+        deadline = time.monotonic() + 8
+        while True:
+            try:
+                self.wait_messages_ready(timeout=.5)
+                verify_target()
+                break
+            except ValueError:
+                if time.monotonic() >= deadline:
+                    raise
+                time.sleep(.15)
+        editor = self.type_editor_text(text, before_write=verify_target)
         if self.editor_text(editor) != text:
             raise ValueError('draft_result_not_verified')
         result = {'state': 'draft_verified', 'length': len(text), 'cleared': False}
         if clear:
-            self.clear_editor(text)
+            self.clear_editor(text, before_clear=verify_target)
             result.update(state='draft_verified_and_cleared', cleared=True)
         return result
 
@@ -1624,20 +2017,44 @@ class Bridge:
         """Read the editor without treating its content as a takeover latch."""
         return {'state': 'draft', 'text': self.editor_text()}
 
-    def send_many(self, expected, groups):
+    def abort_before_submit(self, fresh, expected, text, prior_submit):
+        same_thread = all(fresh.get(key) == expected.get(key) for key in
+                          ('conversation_id', 'candidate_name', 'job_title', 'job_id'))
+        if same_thread and fresh.get('draft') == text:
+            try:
+                self.clear_draft(text)
+            except Exception:
+                pass
+        # Before the first invocation the platform cannot have sent this batch.
+        reason = 'context_changed_during_typing' if prior_submit else 'pre_send_context_changed'
+        raise ValueError(reason)
+
+    def send_many(self, expected, groups, quote_ids=None):
         """Send several reply groups to the same conversation in order."""
         if (not isinstance(groups, list) or not 1 <= len(groups) <= 3
-                or any(not isinstance(group, list) for group in groups)):
+                or any(not isinstance(group, list) for group in groups)
+                or (quote_ids is not None and (not isinstance(quote_ids, list)
+                                               or len(quote_ids) != len(groups)))):
             raise ValueError('reply_groups_invalid')
         current = expected
         message_ids = []
         texts = []
         for index, group in enumerate(groups):
-            receipt = self.send_segments(current, group)
+            try:
+                if quote_ids and quote_ids[index]:
+                    receipt = self.send_segments(current, group, quote_id=quote_ids[index])
+                else:
+                    receipt = self.send_segments(current, group)
+            except ValueError as exc:
+                if index and str(exc) in ('pre_send_context_changed', 'human_quote_present', 'quote_preview_unverified'):
+                    raise ValueError('context_changed_between_reply_segments') from exc
+                raise
             message_ids.extend(receipt.get('message_ids') or [])
             texts.extend(receipt.get('texts') or [])
             if index + 1 < len(groups):
-                current = self.snapshot()
+                latest = self.snapshot()
+                self.verify_batch_continuation(current, latest, receipt['message_ids'])
+                current = latest
         return {
             'state': 'sent',
             'conversation_id': expected['conversation_id'],
@@ -1647,6 +2064,16 @@ class Bridge:
             'message_id': message_ids[0] if message_ids else '',
             'text': ' '.join(texts),
         }
+
+    @staticmethod
+    def verify_batch_continuation(before, after, receipt_ids):
+        from engine import Store
+        receipts = set(receipt_ids)
+        original = [message for message in after['messages'] if message['id'] not in receipts]
+        same_thread = all(after.get(key) == before.get(key) for key in ('candidate_name', 'job_title', 'job_id'))
+        if (not same_thread or len(after['messages']) - len(original) != len(receipts)
+                or Store.version(dict(after, messages=original, conversation_id=before['conversation_id'])) != Store.version(before)):
+            raise ValueError('context_changed_between_reply_segments')
 
     def click_exchange(self, kind):
         labels = {'wechat': '换微信', 'phone': '换电话', 'resume': '求简历'}
@@ -1672,61 +2099,69 @@ class Bridge:
     def accept_exchange_request(self):
         """Accept a candidate-initiated WeChat/phone/resume exchange."""
         root = self.bound()
-        p = self.cfg['profile']
-        requests = []
-        buttons = []
-
+        if self.conversation_closed(root):
+            return {'state': 'closed'}
         def collect(root):
-            requests.clear()
-            buttons.clear()
+            bars = {}
             for node in self.all(root):
                 try:
-                    name = (node.CurrentName or '').strip()
-                    if not name or len(name) > 80:
+                    if node.CurrentIsOffscreen:
                         continue
-                    if is_exchange_request_text(name):
-                        requests.append(node)
-                    elif name in ('同意', '接受', '同意交换', '确认交换'):
-                        buttons.append(node)
+                    name = (node.CurrentName or '').strip()
+                    control = node.CurrentControlType
+                    label = control == 50020 and is_exchange_request_text(name)
+                    button = (control in (50000, 50005)
+                              and name in ('同意', '接受', '同意交换', '确认交换'))
+                    if not (label or button):
+                        continue
+                    parent = node
+                    for _ in range(4):
+                        parent = self.walker.GetParentElement(parent)
+                        if not parent:
+                            break
+                        if 'notice-list' in parent.CurrentClassName.split():
+                            labels, buttons = bars.setdefault(self.rid(parent), ([], []))
+                            if label:
+                                labels.append(name)
+                            else:
+                                buttons.append(node)
+                            break
                 except Exception:
                     continue
+            return [(labels[0], buttons[0] if len(buttons) == 1 else None)
+                    for labels, buttons in bars.values() if labels]
 
-        collect(root)
+        requests = collect(root)
         if not requests:
             return {'state': 'none'}
-        visible = [node for node in requests if not node.CurrentIsOffscreen]
-        if not visible:
-            try:
-                scope = self.one(root, p['message_root_class'], visible=True)
-                box = scope.CurrentBoundingRectangle
-                scroll_screen_wheel(
-                    (box.left + box.right) // 2,
-                    (box.top + box.bottom) // 2, -10)
-                time.sleep(.8)
-            except Exception:
-                pass
-            root = self.bound()
-            collect(root)
-            visible = [node for node in requests if not node.CurrentIsOffscreen]
-        usable = [node for node in buttons if not node.CurrentIsOffscreen]
-        if not usable:
-            return {'state': 'request_not_visible' if not visible
-                    else 'request_without_button'}
-        rect = (visible[0] if visible else requests[0]).CurrentBoundingRectangle
-        center = ((rect.left + rect.right) / 2, (rect.top + rect.bottom) / 2)
+        target_name, node = requests[0]
+        if node is None:
+            return {'state': 'request_without_button'}
+        same_request_count = sum(name == target_name for name, _ in requests)
+        kind = next((label for label, token in (
+            ('换微信', '微信'), ('换电话', '电话'), ('换电话', '手机'),
+            ('求简历', '简历')) if token in target_name), None)
+        invoke = self.pattern(node, 10000, U.IUIAutomationInvokePattern)
+        if invoke:
+            invoke.Invoke()
+            route = 'uia_invoke'
+        else:
+            route = self.invoke_with_parents(node)
+        confirm_route = self.confirm_exchange_dialog(kind) if kind else None
+        deadline = time.monotonic() + 3
+        while time.monotonic() < deadline:
+            time.sleep(.15)
+            requests = collect(self.bound())
+            if sum(name == target_name for name, _ in requests) < same_request_count:
+                state = 'accepted_more_pending' if requests else 'accepted'
+                return {'state': state, 'route': route, 'confirm_route': confirm_route}
+        return {'state': 'unconfirmed', 'route': route, 'confirm_route': confirm_route}
 
-        def distance(node):
-            box = node.CurrentBoundingRectangle
-            return (abs((box.left + box.right) / 2 - center[0])
-                    + abs((box.top + box.bottom) / 2 - center[1]))
-
-        usable.sort(key=distance)
-        node = usable[0]
-        if distance(node) > 420:
-            return {'state': 'request_not_visible'}
-        route = self.click_node_center(node)
-        return {'state': 'accepted', 'route': route,
-                'label': (node.CurrentName or '').strip()}
+    def conversation_closed(self, root):
+        return any(
+            node.CurrentControlType == 50020 and not node.CurrentIsOffscreen
+            and is_closed_conversation_text(node.CurrentName)
+            for node in self.all(root))
 
     def clear_draft(self, expected):
         """Clear only the exact text that the caller already verified."""
@@ -1760,53 +2195,53 @@ def main(request):
                 raise ValueError('message_page_entry_not_unique')
             bridge.invoke(candidates[0])
             time.sleep(.7)
-        try:
-            bridge.wait_messages_ready(timeout=2)
-        except ValueError:
-            root = bridge.bound()
-            rows = bridge.nodes(root, bridge.cfg['profile']['item_class'], visible=True)
-            if not rows:
-                raise ValueError('conversation_rows_not_visible')
-            target = rows[0]
-            for row in rows:
-                try:
-                    if bridge.contact_fields(row)['unread']:
-                        target = row
-                        break
-                except ValueError:
-                    continue
-            bridge.invoke(target)
-            bridge.wait_messages_ready()
+        bridge.wait_url('/web/chat/index')
+        bridge.one(bridge.bound(), bridge.cfg['profile']['list_class'], visible=True)
         return {'state': 'messages_ready'}
+    if action == 'watch_current':
+        return bridge.watch_current()
     if action == 'read_current':
         try:
             return {'state': 'snapshot', 'snapshot': bridge.snapshot()}
         except ValueError as exc:
             message = str(exc)
+            if message == 'conversation_closed':
+                root = bridge.bound()
+                try:
+                    row = bridge.selected(root)
+                    fields = bridge.contact_fields(row)
+                    return {'state': 'closed',
+                            'conversation_id': bridge.contact_id(fields, row=row)}
+                except ValueError:
+                    return {'state': 'closed'}
             if 'job_not_mapped' in message:
                 return {'state': 'unmapped'}
             if message in (
-                    'selected_contact_not_unique', 'candidate_header_not_matched',
+                    'selected_contact_not_unique', 'candidate_name_not_unique',
+                    'job_title_not_unique', 'candidate_header_not_matched',
                     'candidate_header_not_unique', 'job_header_not_unique',
                     'message_root_not_unique', 'no_readable_dialogue') or (
                     message.startswith('native_control_not_unique:')):
                 return {'state': 'none'}
             raise
     if action == 'scan':
-        return bridge.scan(bool(request.get('deep')))
+        return bridge.scan(bool(request.get('deep')), recover_unread=request.get('recover_unread', True))
+    if action == 'inbox_counts':
+        return bridge.inbox_counts()
     if action == 'inventory':
         return bridge.inventory()
     if action == 'read':
         return {'snapshot': bridge.read(
             request['conversation_id'],
             candidate_name=request.get('candidate_name'),
-            job_title=request.get('job_title'))}
+            job_title=request.get('job_title'),
+            restore_all=bool(request.get('restore_all')))}
     if action == 'send':
         return bridge.send(request['expected'], request['text'])
     if action == 'send_segments':
         return bridge.send_segments(request['expected'], request['segments'])
     if action == 'send_many':
-        return bridge.send_many(request['expected'], request['groups'])
+        return bridge.send_many(request['expected'], request['groups'], request.get('quote_ids'))
     if action == 'click_exchange':
         return bridge.click_exchange(request['kind'])
     if action == 'exchange_target':
@@ -1830,6 +2265,7 @@ if __name__ == '__main__':
     sys.stdout.reconfigure(encoding='utf-8')
     try:
         request = json.loads(Path(sys.argv[1]).read_text(encoding='utf-8-sig'))
+        request_context.set(request.get('trace_request_id') or '')
         print(json.dumps(main(request), ensure_ascii=False))
     except Exception as exc:
         error = str(exc) if isinstance(exc, ValueError) else type(exc).__name__

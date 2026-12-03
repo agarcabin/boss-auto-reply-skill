@@ -40,6 +40,13 @@
   h1 { margin: 7px 0 6px; font-size: clamp(26px, 3vw, 40px); line-height: 1.1; letter-spacing: -.02em; }
   .sub { margin: 0; color: var(--muted); font-size: 13px; }
   .header-actions { display: flex; align-items: center; gap: 10px; flex-wrap: wrap; justify-content: flex-end; }
+  .date-ranges { display: flex; gap: 5px; padding: 4px; background: #fff; border: 1px solid var(--line); border-radius: 11px; }
+  .date-ranges button { border: 0; border-radius: 7px; padding: 7px 10px; background: transparent; color: var(--muted); cursor: pointer; }
+  .date-ranges button[aria-pressed="true"] { background: var(--teal); color: white; }
+  .custom-dates { display: flex; gap: 7px; align-items: center; flex-wrap: wrap; }
+  .custom-dates[hidden] { display: none; }
+  .custom-dates input { border: 1px solid var(--line); border-radius: 7px; padding: 6px; max-width: 148px; }
+  .date-error { color: var(--rose); font-size: 12px; }
   .live { display: inline-flex; align-items: center; gap: 7px; padding: 7px 11px; border-radius: 999px; background: var(--teal-soft); color: var(--teal); font-size: 12px; font-weight: 700; }
   .live i { width: 7px; height: 7px; border-radius: 50%; background: var(--teal); box-shadow: 0 0 0 4px rgba(13,127,140,.12); }
   .live.stale { background: var(--rose-soft); color: var(--rose); }
@@ -156,9 +163,22 @@
     <div>
       <div class="eyebrow">BOSS AUTO REPLY</div>
       <h1>沟通报告</h1>
-      <p class="sub" id="subtitle">本地聊天记录 · 时间取本地首次记录 · 自动汇总微信、手机号与简历交换 · 每 5 秒实时刷新</p>
+      <p class="sub" id="subtitle">按最新回复时间筛选 · 北京时间 · 汇总微信、手机号与简历交换 · 每 5 秒实时刷新</p>
     </div>
     <div class="header-actions">
+      <div class="date-ranges" role="group" aria-label="按最新回复时间筛选">
+        <button type="button" data-range="today" aria-pressed="true">今日</button>
+        <button type="button" data-range="yesterday" aria-pressed="false">昨日</button>
+        <button type="button" data-range="week" aria-pressed="false">本周</button>
+        <button type="button" data-range="all" aria-pressed="false">累计</button>
+        <button type="button" data-range="custom" aria-pressed="false">自选时间</button>
+      </div>
+      <div class="custom-dates" id="customDates" hidden>
+        <input type="date" id="dateFrom" aria-label="开始日期">
+        <span>至</span>
+        <input type="date" id="dateTo" aria-label="结束日期">
+        <span class="date-error" id="dateError" role="alert"></span>
+      </div>
       <span class="live" id="live"><i></i><span id="liveText">实时</span></span>
       <span class="updated" id="updated">正在读取…</span>
       <button class="btn" id="refresh">刷新</button>
@@ -204,7 +224,7 @@
       <table>
         <thead>
           <tr>
-            <th class="sortable" data-sort="time">时间 <span class="arrow" id="timeArrow">↓</span></th>
+            <th class="sortable" data-sort="time">最新回复 <span class="arrow" id="timeArrow">↓</span></th>
             <th>候选人</th>
             <th>企业</th>
             <th>岗位</th>
@@ -255,11 +275,12 @@ const state = {
   historyRecords: [],
   historyListSignature: '',
   drawerSignature: '',
+  rangeMode: 'today',
 };
 
 if (state.staticMode) {
   document.getElementById('subtitle').textContent =
-    '本地 HTML 快照 · 生成时数据固定 · 可离线打开 · 点击「查看聊天记录」在页面内展开';
+    '本地 HTML 快照 · 按最新回复时间筛选（北京时间） · 可离线打开 · 聊天记录在页面内展开';
 }
 
 if (state.historyMode) {
@@ -285,6 +306,30 @@ function fmtTime(value) {
   return `${date.getFullYear()}-${pad(date.getMonth() + 1)}-${pad(date.getDate())} ${pad(date.getHours())}:${pad(date.getMinutes())}`;
 }
 
+function shanghaiDay(value = new Date()) {
+  const date = new Date(value);
+  if (Number.isNaN(date.getTime())) return '';
+  return new Intl.DateTimeFormat('sv-SE', {
+    timeZone: 'Asia/Shanghai', year: 'numeric', month: '2-digit', day: '2-digit',
+  }).format(date);
+}
+
+function rangeBounds(mode, now = new Date()) {
+  if (mode === 'all') return ['', ''];
+  const today = shanghaiDay(now);
+  const date = new Date(`${today}T00:00:00Z`);
+  if (mode === 'yesterday') date.setUTCDate(date.getUTCDate() - 1);
+  if (mode === 'week') date.setUTCDate(date.getUTCDate() - (date.getUTCDay() + 6) % 7);
+  const from = date.toISOString().slice(0, 10);
+  return [from, mode === 'yesterday' ? from : today];
+}
+
+function inDateRange(value, from, to) {
+  if (!from && !to) return true;
+  const day = shanghaiDay(value);
+  return Boolean(day && (!from || day >= from) && (!to || day <= to));
+}
+
 function contactOf(record, key) {
   return ((record.contacts || {})[key] || {}).value || '';
 }
@@ -299,7 +344,7 @@ function renderMetrics(metrics) {
     ['已回复会话', metrics.replied, '至少有 1 条我方消息'],
     ['消息总数', metrics.messages, '候选人 + 我方'],
     ['获得微信', metrics.wechat, '已识别微信号'],
-    ['获得手机号', metrics.phone, '已识别 11 位手机号'],
+    ['获得手机号', metrics.phone, '明确收到的手机或电话信息'],
     ['交换简历', metrics.resume, '已识别简历交换'],
     ['未完全回复', metrics.needs_human, '需要人工补充知识库'],
   ];
@@ -337,7 +382,12 @@ function filteredRecords() {
   const phone = el('phoneFilter').value;
   const resume = el('resumeFilter').value;
   const handoff = el('handoffFilter').value;
+  const [from, to] = state.rangeMode === 'custom'
+    ? [el('dateFrom').value, el('dateTo').value] : rangeBounds(state.rangeMode);
+  const invalid = Boolean(from && to && from > to);
+  el('dateError').textContent = invalid ? '开始日期不能晚于结束日期' : '';
   return records.filter((record) => {
+    if (invalid || !inDateRange(record.last_reply_time, from, to)) return false;
     const haystack = [
       record.candidate_name, record.job_title, record.job_id, record.account,
       contactOf(record, 'wechat'), contactOf(record, 'phone'),
@@ -354,10 +404,30 @@ function filteredRecords() {
     }
     return true;
   }).sort((a, b) => {
-    const left = a.first_message_time || '';
-    const right = b.first_message_time || '';
+    const left = a.last_reply_time || '';
+    const right = b.last_reply_time || '';
     return state.sort === 'desc' ? right.localeCompare(left) : left.localeCompare(right);
   });
+}
+
+function recordSignature(record) {
+  return JSON.stringify([record.message_count, record.last_message_time, record.last_reply_time,
+    record.handoffs || record.handoff, record.contacts]);
+}
+
+function renderReportView() {
+  const records = filteredRecords();
+  const hasContact = (record, key) => Boolean(contactOf(record, key));
+  renderMetrics({
+    conversations: records.length,
+    replied: records.filter((record) => record.reply_count > 0).length,
+    messages: records.reduce((total, record) => total + (record.message_count || 0), 0),
+    wechat: records.filter((record) => hasContact(record, 'wechat')).length,
+    phone: records.filter((record) => hasContact(record, 'phone')).length,
+    resume: records.filter((record) => hasContact(record, 'resume')).length,
+    needs_human: records.filter((record) => record.handoff).length,
+  });
+  renderRows();
 }
 
 function contactRow(label, value, className = '') {
@@ -386,7 +456,7 @@ function renderRows() {
 
     const time = document.createElement('td');
     time.className = 'time';
-    time.textContent = fmtTime(record.first_message_time);
+    time.textContent = fmtTime(record.last_reply_time);
     const count = document.createElement('small');
     count.textContent = `${record.message_count || 0} 条消息`;
     time.append(count);
@@ -424,7 +494,7 @@ function renderRows() {
     const phone = contactOf(record, 'phone');
     const resume = contactOf(record, 'resume');
     if (wechat) lines.push(`微信：${wechat}`);
-    if (phone) lines.push(`电话：${phone}`);
+    if (phone) lines.push(`手机号（电话）：${phone}`);
     if (resume) lines.push('已交换简历');
     if (!lines.length) lines.push('否');
     contacts.append(...lines.map((text) => Object.assign(
@@ -493,7 +563,7 @@ function renderHistoryOptions() {
   const records = historyFiltered();
   state.historyRecords = records;
   state.historyListSignature = ((state.data && state.data.records) || []).map(
-    (record) => [record.conversation_id, record.message_count, record.last_message_time].join('|'),
+    (record) => [record.conversation_id, recordSignature(record)].join('|'),
   ).join(';;');
   const select = el('historySelect');
   select.replaceChildren(...records.map((record, index) => {
@@ -516,30 +586,31 @@ function openHistoryPanel(record) {
 
 function openDrawer(record) {
   state.selected = record.conversation_id;
-  state.drawerSignature = `${record.message_count || 0}|${record.last_message_time || ''}`;
+  state.drawerSignature = recordSignature(record);
   el('drawerName').textContent = record.candidate_name || '未命名候选人';
   el('drawerJob').textContent = `${record.job_title || record.job_id || '未标注岗位'} · ${record.account || '未命名账号'}`;
   el('drawerFacts').replaceChildren(
     fact(record.initiation || '未判断'),
-    fact(`首次 ${fmtTime(record.first_message_time)}`),
+    fact(`最新回复 ${fmtTime(record.last_reply_time)}`),
     fact(`${record.message_count || 0} 条消息`),
     fact(`我方 ${record.reply_count || 0} 条`),
   );
   el('drawerContacts').replaceChildren(
     drawerContact('微信', contactOf(record, 'wechat')),
-    drawerContact('手机号', contactOf(record, 'phone')),
+    drawerContact('手机号（电话）', contactOf(record, 'phone')),
     drawerContact('简历', contactOf(record, 'resume')),
     drawerContact('会话 ID', record.conversation_id || '', 'id-row'),
   );
   const transcript = el('transcript');
   const messages = record.messages || [];
+  let bubbles = [];
   if (!messages.length) {
     const empty = document.createElement('div');
     empty.className = 'transcript-empty';
     empty.textContent = '暂无聊天正文';
     transcript.replaceChildren(empty);
   } else {
-    transcript.replaceChildren(...messages.map((message) => {
+    bubbles = messages.map((message) => {
       const wrap = document.createElement('div');
       wrap.className = `bubble-wrap ${message.role === 'recruiter' ? 'out' : ''}`;
       const bubble = document.createElement('div');
@@ -552,18 +623,21 @@ function openDrawer(record) {
       bubble.append(meta, text);
       wrap.append(bubble);
       return wrap;
-    }));
+    });
+    transcript.replaceChildren(...bubbles);
   }
-  if (record.handoff) {
+  const notes = record.handoffs || (record.handoff ? [record.handoff] : []);
+  const noteAnchors = new Map();
+  for (const handoff of notes) {
     const note = document.createElement('div');
     note.className = 'handoff-note';
     const title = document.createElement('h3');
     title.textContent = '未完全回复 · 需要人工';
     note.append(title);
     for (const [label, value] of [
-      ['问题', record.handoff.question || '未记录'],
-      ['原因', record.handoff.reason || '未记录'],
-      ['时间', fmtTime(record.handoff.at)],
+      ['问题', handoff.question || '未记录'],
+      ['原因', handoff.reason || '未记录'],
+      ['时间', fmtTime(handoff.at)],
     ]) {
       const row = document.createElement('div');
       row.className = 'row';
@@ -574,7 +648,23 @@ function openDrawer(record) {
       row.append(key, content);
       note.append(row);
     }
-    transcript.append(note);
+    const ids = messages.map((m) => m.id);
+    let index = handoff.message_id ? ids.indexOf(handoff.message_id) : -1;
+    if (index < 0 && handoff.question) {
+      const question = handoff.question.trim();
+      for (let i = messages.length - 1; i >= 0; i -= 1) {
+        const message = messages[i];
+        if (message.role === 'candidate' && (message.text || '').trim() === question
+            && (!handoff.at || !message.first_seen || Date.parse(message.first_seen) <= Date.parse(handoff.at))) {
+          index = i;
+          break;
+        }
+      }
+    }
+    if (index >= 0) {
+      (noteAnchors.get(index) || bubbles[index]).after(note);
+      noteAnchors.set(index, note);
+    } else transcript.append(note);
   }
   document.body.classList.add('drawer-open');
   el('drawer').setAttribute('aria-hidden', 'false');
@@ -605,7 +695,7 @@ function applyData(data) {
   state.data = data;
   if (state.historyMode) {
     const listSignature = (data.records || []).map(
-      (record) => [record.conversation_id, record.message_count, record.last_message_time].join('|'),
+      (record) => [record.conversation_id, recordSignature(record)].join('|'),
     ).join(';;');
     if (listSignature !== state.historyListSignature) {
       renderHistoryOptions();
@@ -617,19 +707,18 @@ function applyData(data) {
       openHistoryPanel(initial);
     } else {
       const selected = (data.records || []).find((r) => r.conversation_id === state.selected);
-      const signature = selected ? `${selected.message_count || 0}|${selected.last_message_time || ''}` : '';
+      const signature = selected ? recordSignature(selected) : '';
       if (selected && signature !== state.drawerSignature) openDrawer(selected);
       else if (!selected) openHistoryPanel();
     }
   } else {
-    renderMetrics(data.metrics || {});
     renderAccountOptions(data.records || []);
-    renderRows();
+    renderReportView();
   }
   el('updated').textContent = `更新 ${fmtTime(data.generated_at).slice(11)}`;
   if (!state.historyMode && state.selected) {
     const selected = (data.records || []).find((r) => r.conversation_id === state.selected);
-    const signature = selected ? `${selected.message_count || 0}|${selected.last_message_time || ''}` : '';
+    const signature = selected ? recordSignature(selected) : '';
     if (selected && signature !== state.drawerSignature) openDrawer(selected);
   }
 }
@@ -679,12 +768,27 @@ el('historySelect').addEventListener('change', () => {
 });
 el('reset').addEventListener('click', () => {
   ['q', 'initiation', 'account', 'wechatFilter', 'phoneFilter', 'resumeFilter', 'handoffFilter'].forEach((id) => { el(id).value = ''; });
-  renderRows();
+  renderReportView();
 });
 ['q', 'initiation', 'account', 'wechatFilter', 'phoneFilter', 'resumeFilter', 'handoffFilter'].forEach((id) => {
-  el(id).addEventListener('input', renderRows);
-  el(id).addEventListener('change', renderRows);
+  el(id).addEventListener('input', renderReportView);
+  el(id).addEventListener('change', renderReportView);
 });
+document.querySelectorAll('[data-range]').forEach((button) => {
+  button.addEventListener('click', () => {
+    state.rangeMode = button.dataset.range;
+    document.querySelectorAll('[data-range]').forEach((item) => {
+      item.setAttribute('aria-pressed', String(item === button));
+    });
+    el('customDates').hidden = state.rangeMode !== 'custom';
+    if (state.rangeMode === 'custom' && !el('dateFrom').value) {
+      el('dateFrom').value = shanghaiDay();
+      el('dateTo').value = shanghaiDay();
+    }
+    renderReportView();
+  });
+});
+['dateFrom', 'dateTo'].forEach((id) => el(id).addEventListener('change', renderReportView));
 document.querySelector('th[data-sort="time"]').addEventListener('click', () => {
   state.sort = state.sort === 'desc' ? 'asc' : 'desc';
   el('timeArrow').textContent = state.sort === 'desc' ? '↓' : '↑';

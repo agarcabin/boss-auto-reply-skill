@@ -10,6 +10,8 @@ from contextlib import contextmanager
 from datetime import datetime
 from pathlib import Path
 
+from segmentation import split_reply_text
+
 
 def digest(value):
     return hashlib.sha256(json.dumps(value, ensure_ascii=False, sort_keys=True,
@@ -17,13 +19,8 @@ def digest(value):
 
 
 def reply_segments(text):
-    """Split sentence periods into separate messages, without trailing periods."""
-    parts = [part.strip() for part in str(text or '').split('。') if part.strip()]
-    if not parts:
-        return []
-    if len(parts) > 3:
-        parts = parts[:2] + [' '.join(parts[2:])]
-    return [part.rstrip('。').strip() for part in parts if part.rstrip('。').strip()]
+    """Split periods, questions and every second comma into separate messages."""
+    return split_reply_text(text)
 
 
 def candidate_question(snapshot):
@@ -42,6 +39,8 @@ def candidate_question(snapshot):
 # Latches raised by the sender itself may be cleared by an explicit platform
 # re-check. Human drafts, human outbound messages and manual takeovers may not.
 AUTOMATION_MANUAL_REASONS = ('send_result_unverified', 'reply_partially_sent')
+REOPENABLE_CANCELLATIONS = ('queue_reset_by_reply_current', 'job_disabled_by_settings',
+                            'conversation_closed', 'job_not_mapped')
 
 
 class Store:
@@ -73,7 +72,17 @@ class Store:
               reason TEXT NOT NULL DEFAULT '', source TEXT NOT NULL DEFAULT '',
               request TEXT NOT NULL DEFAULT '', created REAL NOT NULL,
               updated REAL NOT NULL);
+            CREATE TABLE IF NOT EXISTS unread_openings(
+              id INTEGER PRIMARY KEY, account TEXT NOT NULL, conversation TEXT NOT NULL,
+              candidate TEXT NOT NULL, job_title TEXT NOT NULL,
+              state TEXT NOT NULL, reason TEXT NOT NULL DEFAULT '',
+              request TEXT NOT NULL DEFAULT '', detected REAL NOT NULL, updated REAL NOT NULL);
+            CREATE UNIQUE INDEX IF NOT EXISTS unresolved_unread_openings
+                ON unread_openings(account, conversation) WHERE state IN ('detected','opening');
             ''')
+            columns = {row[1] for row in db.execute('PRAGMA table_info(requests)')}
+            if 'verify_attempts' not in columns:
+                db.execute('ALTER TABLE requests ADD COLUMN verify_attempts INTEGER NOT NULL DEFAULT 0')
 
     @contextmanager
     def db(self):
@@ -108,6 +117,45 @@ class Store:
             db.execute("UPDATE settings SET value=? WHERE key='control'", (values[action],))
         return self.status()
 
+    def request_current_reply(self):
+        now = time.time()
+        with self.db() as db:
+            cancelled = db.execute(
+                "UPDATE requests SET state='cancelled',answer=NULL,"
+                "reason='queue_reset_by_reply_current',updated=? "
+                "WHERE state IN ('pending','ready')", (now,)).rowcount
+            for key, value in (
+                    ('overlay_reply_current', str(time.time_ns())),
+                    ('overlay_queue_next', ''),
+                    ('overlay_stage', '旧任务已清空，准备回复当前窗口')):
+                db.execute('INSERT OR REPLACE INTO settings VALUES(?,?)',
+                           (key, value))
+        return {'state': 'requested', 'cancelled': cancelled}
+
+    def consume_current_reply(self):
+        with self.db() as db:
+            row = db.execute(
+                "SELECT value FROM settings WHERE key='overlay_reply_current'").fetchone()
+            if not row or not row['value']:
+                return False
+            db.execute(
+                "UPDATE settings SET value='' WHERE key='overlay_reply_current'")
+        return True
+
+    def discard_request(self, request_id, reason, version=None):
+        with self.db() as db:
+            db.execute(
+                "UPDATE requests SET state='cancelled',reason=?,updated=? "
+                "WHERE id=? AND state IN ('pending','ready') AND (? IS NULL OR version=?)",
+                (reason, time.time(), request_id, version, version))
+
+    def skip_closed_conversation(self, conversation_id):
+        with self.db() as db:
+            db.execute(
+                "UPDATE requests SET state='cancelled',reason='conversation_closed',updated=? "
+                "WHERE conversation=? AND state IN ('pending','ready')",
+                (time.time(), conversation_id))
+
     def status(self):
         with self.db() as db:
             counts = {r['state']: r['n'] for r in db.execute('SELECT state,count(*) n FROM requests GROUP BY state')}
@@ -119,9 +167,9 @@ class Store:
     def recover(self):
         # A crash after dispatch may have sent. Never put it back into the send queue.
         with self.db() as db:
-            db.execute("UPDATE requests SET state='unknown',reason='process_interrupted_during_send' WHERE state='sending'")
-            if db.execute("SELECT 1 FROM requests WHERE state='unknown'").fetchone():
-                db.execute("UPDATE settings SET value='paused' WHERE key='control'")
+            db.execute("UPDATE requests SET state='unknown',"
+                       "reason='process_interrupted_during_send',verify_attempts=0 "
+                       "WHERE state='sending'")
 
     @staticmethod
     def validate(snapshot):
@@ -140,12 +188,15 @@ class Store:
 
     @staticmethod
     def version(s):
-        return digest({'conversation_id': s['conversation_id'], 'job_id': s['job_id'],
+        context = {'conversation_id': s['conversation_id'], 'job_id': s['job_id'],
                        'job_title': s.get('job_title', ''),
                        'knowledge_position': s.get('knowledge_position', ''),
                        'mapping_hash': s.get('mapping_hash', ''),
                        'messages': s['messages'], 'draft': s.get('draft', ''),
-                       'non_text_last': bool(s.get('non_text_last'))})
+                       'non_text_last': bool(s.get('non_text_last'))}
+        if s.get('job_recruiting_active') is True:
+            context['job_recruiting_active'] = True
+        return digest(context)
 
     def ingest(self, snapshot, allowed_jobs, max_rounds=3, new_is_event=False, baseline_only=False):
         self.validate(snapshot)
@@ -174,7 +225,7 @@ class Store:
             previous = json.loads(old['snapshot'])
             db.execute('UPDATE conversations SET job=?,version=?,snapshot=? WHERE id=?',
                        (job, version, json.dumps(snapshot, ensure_ascii=False), cid))
-            db.execute("UPDATE requests SET state='stale',reason='context_changed',updated=? WHERE conversation=? AND state IN ('pending','ready')", (now, cid))
+            invalidated = db.execute("UPDATE requests SET state='stale',reason='context_changed',updated=? WHERE conversation=? AND state IN ('pending','ready')", (now, cid)).rowcount
             if baseline_only:
                 return {'state': 'baseline', 'new_candidate': False,
                         'last_role': previous['messages'][-1]['role'] if previous.get('messages') else ''}
@@ -209,10 +260,17 @@ class Store:
             dialogue = [m for m in snapshot['messages'] if m['role'] != 'system']
             incoming = [m for m in new if m['role'] == 'candidate']
             last_role = dialogue[-1]['role'] if dialogue else ''
-            if not new or not dialogue or last_role != 'candidate':
+            if not first_seen and incoming and owned:
+                last_outbound = max(i for i, message in enumerate(dialogue) if message['role'] == 'recruiter')
+                earlier_ids = {message['id'] for message in dialogue[:last_outbound]}
+                during_send = [message['text'] for message in incoming if message['id'] in earlier_ids]
+                if during_send:
+                    self.write_handoff(db, cid, '\n'.join(during_send)[:2000],
+                                       '候选人在发送过程中追加消息，请核对并补答', 'agent_handoff', '', now)
+            if not dialogue or last_role != 'candidate':
                 return {'state': 'observed', 'new_candidate': bool(incoming),
                         'last_role': last_role}
-            if not incoming:
+            if not incoming and not invalidated:
                 return {'state': 'observed', 'new_candidate': False,
                         'last_role': last_role}
             # Same event cannot be recreated by a restart or repeated scan.
@@ -223,8 +281,8 @@ class Store:
                 trailing.insert(0, message['id'])
             request_id = digest([cid, job, trailing])
             payload = dict(request_id=request_id, version=version, snapshot=snapshot)
-            known = db.execute('SELECT state FROM requests WHERE id=?', (request_id,)).fetchone()
-            if known and known['state'] in ('stale', 'cancelled'):
+            known = db.execute('SELECT state,reason FROM requests WHERE id=?', (request_id,)).fetchone()
+            if known and (known['state'] == 'stale' or known['reason'] in REOPENABLE_CANCELLATIONS):
                 # Two quick candidate messages can invalidate a queued reply
                 # before it is sent. Keep the same durable queue slot but make
                 # it live again for the current context instead of silently
@@ -233,17 +291,30 @@ class Store:
                     "UPDATE requests SET state='pending',version=?,payload=?,answer=NULL,"
                     "reason='requeued_latest_context',updated=? WHERE id=?",
                     (version, json.dumps(payload, ensure_ascii=False), now, request_id))
-            else:
-                db.execute('INSERT OR IGNORE INTO requests VALUES(?,?,?,?,?,?,?,?,?)',
+            elif not known:
+                db.execute('INSERT OR IGNORE INTO requests'
+                           '(id,conversation,version,state,payload,answer,reason,created,updated)'
+                           ' VALUES(?,?,?,?,?,?,?,?,?)',
                            (request_id, cid, version, 'pending', json.dumps(payload, ensure_ascii=False),
                             None, '', now, now))
+            else:
+                return {'state': known['state'], 'request_id': request_id,
+                        'new_candidate': bool(incoming), 'last_role': last_role}
             return {'state': 'pending', 'request_id': request_id,
-                    'new_candidate': True, 'last_role': last_role}
+                    'new_candidate': bool(incoming), 'last_role': last_role}
 
-    def pending(self):
+    def pending(self, include_created=False):
         with self.db() as db:
-            rows = db.execute("SELECT payload FROM requests WHERE state='pending' ORDER BY created LIMIT 20").fetchall()
-            return [json.loads(r[0]) for r in rows]
+            rows = db.execute("SELECT payload,created FROM requests WHERE state='pending' "
+                              "ORDER BY created, rowid LIMIT 20").fetchall()
+            return [dict(json.loads(row['payload']), created=row['created']) if include_created
+                    else json.loads(row['payload']) for row in rows]
+
+    def is_pending(self, request_id, version=None):
+        with self.db() as db:
+            return db.execute(
+                "SELECT 1 FROM requests WHERE id=? AND state='pending' AND (? IS NULL OR version=?)",
+                (request_id, version, version)).fetchone() is not None
 
     def next_queued_name(self, exclude=''):
         with self.db() as db:
@@ -290,7 +361,7 @@ class Store:
             return result
         dialogue = [m for m in snapshot['messages'] if m['role'] != 'system']
         if not dialogue or dialogue[-1]['role'] != 'candidate':
-            return {'state': 'observed'}
+            return {'state': 'observed', 'reason': 'latest_message_not_candidate'}
         trailing = []
         for message in reversed(dialogue):
             if message['role'] != 'candidate':
@@ -300,31 +371,75 @@ class Store:
         request_id = digest([cid, job, trailing])
         with self.db() as db:
             current = db.execute('SELECT * FROM conversations WHERE id=?', (cid,)).fetchone()
-            if current['manual'] or snapshot.get('draft', '').strip() or (max_rounds and current['rounds'] >= max_rounds):
-                return {'state': 'manual'}
+            if current['manual']:
+                return {'state': 'manual', 'reason': current['reason'] or 'manual_takeover'}
+            if current['version'] != self.version(snapshot):
+                return {'state': 'stale', 'reason': 'context_changed'}
+            if snapshot.get('draft', '').strip():
+                return {'state': 'manual', 'reason': 'human_draft_present'}
+            if max_rounds and current['rounds'] >= max_rounds:
+                return {'state': 'manual', 'reason': 'automatic_round_limit'}
             version = self.version(snapshot)
             payload = {'request_id': request_id, 'version': version, 'snapshot': snapshot}
             now = time.time()
-            known = db.execute('SELECT state FROM requests WHERE id=?', (request_id,)).fetchone()
+            known = db.execute('SELECT state,reason FROM requests WHERE id=?', (request_id,)).fetchone()
             if known:
-                if known['state'] in ('stale', 'cancelled'):
+                if known['state'] == 'stale' or known['reason'] in REOPENABLE_CANCELLATIONS:
                     db.execute(
                         "UPDATE requests SET state='pending',version=?,payload=?,answer=NULL,"
                         "reason='',updated=? WHERE id=?",
                         (version, json.dumps(payload, ensure_ascii=False), now, request_id))
                     return {'state': 'pending', 'request_id': request_id}
                 return {'state': known['state'], 'request_id': request_id}
-            db.execute('INSERT INTO requests VALUES(?,?,?,?,?,?,?,?,?)',
+            db.execute('INSERT INTO requests'
+                       '(id,conversation,version,state,payload,answer,reason,created,updated)'
+                       ' VALUES(?,?,?,?,?,?,?,?,?)',
                        (request_id, cid, version, 'pending', json.dumps(payload, ensure_ascii=False), None, '', now, now))
         return {'state': 'pending', 'request_id': request_id}
+
+    def note_unread_openings(self, account, conversations, contacts):
+        now = time.time()
+        with self.db() as db:
+            for cid in conversations:
+                contact = contacts.get(cid, {})
+                db.execute(
+                    "INSERT OR IGNORE INTO unread_openings "
+                    "(account,conversation,candidate,job_title,state,detected,updated) "
+                    "VALUES(?,?,?,?,'detected',?,?)",
+                    (account, cid, contact.get('candidate_name', ''),
+                     contact.get('job_title', ''), now, now))
+
+    def next_unread_opening(self, account, in_progress=False):
+        states = ('opening', 'opening' if in_progress else 'detected')
+        with self.db() as db:
+            row = db.execute(
+                "SELECT * FROM unread_openings WHERE account=? AND state IN (?,?) AND updated<=? "
+                "ORDER BY state='opening' DESC,id LIMIT 1", (account, *states, time.time())).fetchone()
+        return dict(row) if row else None
+
+    def begin_unread_opening(self, opening):
+        with self.db() as db:
+            db.execute("UPDATE unread_openings SET state='opening',updated=? "
+                       "WHERE id=? AND state='detected'", (time.time(), opening['id']))
+
+    def finish_unread_opening(self, opening, state, reason='', request='', retry_after=0):
+        with self.db() as db:
+            db.execute(
+                "UPDATE unread_openings SET state=?,reason=?,request=?,updated=? "
+                "WHERE id=? AND state='opening'",
+                (state, reason, request, time.time() + retry_after, opening['id']))
+
+    def cancel_unread_openings(self, account):
+        with self.db() as db:
+            db.execute(
+                "UPDATE unread_openings SET state='cancelled',reason='replaced_by_reply_current',updated=? "
+                "WHERE account=? AND state IN ('detected','opening')", (time.time(), account))
 
     def requeue_current(self, snapshot, allowed_jobs, max_rounds=0,
                         release_latches=False, force_reply=False):
         """Queue the current candidate question again after an explicit re-check.
 
-        Used by the overlay's "回复当前窗口" button and by unknown-send
-        reconciliation. The caller has already read the page, so a trailing
-        candidate message means no reply of ours is present.
+        Used by the overlay's "回复当前窗口" button after reading the page.
         """
         self.validate(snapshot)
         cid, job = snapshot['conversation_id'], snapshot['job_id']
@@ -355,6 +470,10 @@ class Store:
         now = time.time()
         with self.db() as db:
             current = db.execute('SELECT * FROM conversations WHERE id=?', (cid,)).fetchone()
+            if db.execute(
+                    "SELECT 1 FROM requests WHERE conversation=? "
+                    "AND state IN ('sending','unknown')", (cid,)).fetchone():
+                return {'state': 'manual', 'reason': 'resolve_unknown_send_first'}
             if current and current['manual'] and not force_reply:
                 reason = current['reason']
                 allowed = (reason in AUTOMATION_MANUAL_REASONS
@@ -373,10 +492,6 @@ class Store:
                 "UPDATE requests SET state='stale',reason='superseded_by_reply_current',"
                 "updated=? WHERE conversation=? AND state IN ('pending','ready') AND id<>?",
                 (now, cid, request_id))
-            db.execute(
-                "UPDATE requests SET state='cancelled',reason='superseded_by_reply_current',"
-                "updated=? WHERE conversation=? AND state IN ('sending','unknown') AND id<>?",
-                (now, cid, request_id))
             known = db.execute('SELECT state FROM requests WHERE id=?', (request_id,)).fetchone()
             if known and known['state'] == 'sent' and not force_reply:
                 return {'state': 'already_replied', 'request_id': request_id}
@@ -387,21 +502,39 @@ class Store:
                     (version, json.dumps(payload, ensure_ascii=False), now, request_id))
             else:
                 db.execute(
-                    'INSERT INTO requests VALUES(?,?,?,?,?,?,?,?,?)',
+                    'INSERT INTO requests'
+                    '(id,conversation,version,state,payload,answer,reason,created,updated)'
+                    ' VALUES(?,?,?,?,?,?,?,?,?)',
                     (request_id, cid, version, 'pending',
                      json.dumps(payload, ensure_ascii=False), None,
                      'reply_current_requested', now, now))
             db.execute('DELETE FROM handoffs WHERE conversation=?', (cid,))
         return {'state': 'pending', 'request_id': request_id}
 
-    def reconcile_unknown(self, read_conversation, allowed_jobs):
+    @staticmethod
+    def unconfirmed_question(answer, snapshot, confirmed_segments=0):
+        pending = []
+        index = 0
+        for group in answer.get('items') or []:
+            index += len(group.get('segments') or [])
+            if index > confirmed_segments:
+                pending.extend(q['question'] for q in group.get('answered_questions') or [] if q.get('question'))
+                if group.get('handoff'):
+                    pending.extend(note['question'] for note in answer.get('handoffs') or [] if note.get('question'))
+        if pending:
+            # Keep individual knowledge gaps in their own cards. A delivery
+            # alert identifies the first unconfirmed issue, not the whole burst.
+            return pending[0]
+        return candidate_question(snapshot).split('\n')[-1]
+
+    def reconcile_unknown(self, read_conversation, allowed_jobs, max_attempts=3):
         """Verify interrupted sends against the page before resuming.
 
-        A matching platform message is recorded as sent. A trailing candidate
-        message proves our reply is absent and is queued again for a fresh
-        generation. Anything ambiguous is handed to a human, never retried
-        blindly.
+        Retry up to max_attempts. A snapshot without a receipt cannot
+        distinguish a failed send from one still being delivered, so the
+        listener keeps running and only skips the request after the last try.
         """
+        from reply_records import reply_text_matches
         results = []
         with self.db() as db:
             rows = [dict(r) for r in db.execute(
@@ -413,8 +546,14 @@ class Store:
                 with self.db() as db:
                     db.execute(
                         "UPDATE requests SET state='unknown',"
-                        "reason='process_interrupted_during_send',updated=? WHERE id=?",
+                        "reason='process_interrupted_during_send',verify_attempts=0,"
+                        "updated=? WHERE id=?",
                         (time.time(), request_id))
+                row['state'] = 'unknown'
+                row['verify_attempts'] = 0
+                row['updated'] = time.time()
+            attempts = int(row.get('verify_attempts') or 0)
+            attempts += 1
             payload = json.loads(row['payload'])
             previous = payload.get('snapshot') or {}
             try:
@@ -427,33 +566,45 @@ class Store:
             try:
                 fresh = read_conversation(row['conversation'], previous)
                 self.validate(fresh)
+                if fresh['conversation_id'] != row['conversation'] or fresh['job_id'] != previous['job_id']:
+                    raise ValueError('send_reconciliation_identity_changed')
             except Exception as exc:
                 reason = str(exc) or type(exc).__name__
-                self.record_handoff(
-                    row['conversation'], candidate_question(previous),
-                    '上次发送结果未能自动核实，请人工确认',
-                    'agent_handoff', request_id)
+                if attempts < max_attempts:
+                    with self.db() as db:
+                        db.execute(
+                            "UPDATE requests SET state='unknown',verify_attempts=?,"
+                            "reason=?,updated=? WHERE id=?",
+                            (attempts, 'verify_retry_%d:%s' % (attempts, reason[:100]),
+                             time.time(), request_id))
+                    results.append({'state': 'retry', 'request_id': request_id,
+                                    'attempt': attempts, 'reason': reason})
+                    continue
                 with self.db() as db:
+                    self.write_handoff(db, row['conversation'], self.unconfirmed_question(answer, previous),
+                                       '上次发送结果连续 3 次未能自动核实，请人工确认',
+                                       'agent_handoff', request_id, time.time())
                     db.execute(
-                        "UPDATE requests SET state='cancelled',reason=?,updated=? WHERE id=?",
-                        ('unverified:' + reason[:120], time.time(), request_id))
+                        "UPDATE requests SET state='cancelled',verify_attempts=?,"
+                        "reason=?,updated=? WHERE id=?",
+                        (attempts, 'unknown_skipped_after_3_tries:' + reason[:100],
+                         time.time(), request_id))
                     db.execute(
                         "UPDATE conversations SET manual=1,reason='send_result_unverified' "
                         "WHERE id=?", (row['conversation'],))
                 results.append({'state': 'needs_human', 'request_id': request_id,
                                 'reason': reason})
                 continue
-            old_ids = {m['id'] for m in previous.get('messages') or []}
+            old_messages = previous['messages']
+            same_history = fresh['messages'][:len(old_messages)] == old_messages
+            old_ids = {m['id'] for m in old_messages}
             new_out = [m for m in fresh['messages']
                        if m['id'] not in old_ids and m['role'] == 'recruiter']
-            remaining = list(new_out)
             matched = []
-            for segment in segments:
-                hit = next((m for m in remaining if m['text'] == segment), None)
-                if not hit:
+            for segment, message in zip(segments, new_out if same_history else []):
+                if not reply_text_matches(message['text'], segment):
                     break
-                matched.append(hit)
-                remaining.remove(hit)
+                matched.append(message)
             if segments and len(matched) == len(segments):
                 with self.db() as db:
                     for message in matched:
@@ -466,49 +617,55 @@ class Store:
                         "reason='reconciled_platform_receipt',updated=? WHERE id=?",
                         (time.time(), request_id))
                     db.execute(
-                        "UPDATE conversations SET version=?,snapshot=?,rounds=rounds+1 "
-                        "WHERE id=?",
-                        (self.version(fresh), json.dumps(fresh, ensure_ascii=False),
-                         row['conversation']))
+                        'UPDATE conversations SET rounds=rounds+1 WHERE id=?',
+                        (row['conversation'],))
+                self.ingest(fresh, allowed_jobs, max_rounds=0)
                 results.append({'state': 'sent', 'request_id': request_id,
                                 'message_ids': [m['id'] for m in matched]})
                 continue
             partial = bool(matched)
-            dialogue = [m for m in fresh['messages'] if m.get('role') != 'system']
-            last_role = dialogue[-1]['role'] if dialogue else ''
             with self.db() as db:
                 for message in matched:
                     db.execute(
                         'INSERT OR IGNORE INTO receipts VALUES(?,?,?,?)',
                         (message['id'], row['conversation'], fresh['job_id'],
                          request_id))
-                db.execute(
-                    "UPDATE requests SET state='cancelled',reason=?,updated=? WHERE id=?",
-                    ('partially_sent' if partial else 'verified_not_sent',
-                     time.time(), request_id))
-            if not partial and last_role == 'candidate':
-                queued = self.requeue_current(fresh, allowed_jobs, 0)
-                results.append({'state': 'requeued', 'request_id': request_id,
-                                'queue_state': queued.get('state'),
-                                'queue_request': queued.get('request_id')})
+            if attempts < max_attempts:
+                with self.db() as db:
+                    db.execute(
+                        "UPDATE requests SET state='unknown',verify_attempts=?,"
+                        "reason=?,updated=? WHERE id=?",
+                        (attempts,
+                         'verify_retry_%d:%s' % (
+                             attempts, 'partially_sent' if partial else 'send_receipt_missing'),
+                         time.time(), request_id))
+                results.append({'state': 'retry', 'request_id': request_id,
+                                'attempt': attempts, 'sent_segments': len(matched)})
                 continue
-            self.record_handoff(
-                row['conversation'],
-                candidate_question(previous) or candidate_question(fresh),
-                '部分回复已发送，请人工补齐' if partial
-                else '页面最后一条不是候选人消息，发送结果需人工确认',
-                'agent_handoff', request_id)
             with self.db() as db:
                 db.execute(
+                    "UPDATE requests SET state='cancelled',verify_attempts=?,"
+                    "reason=?,updated=? WHERE id=?",
+                    (attempts,
+                     ('partially_sent_after_3_tries' if partial
+                      else 'send_receipt_missing_after_3_tries'),
+                     time.time(), request_id))
+                self.write_handoff(
+                    db, row['conversation'], self.unconfirmed_question(answer, previous, len(matched)),
+                    '连续 3 次未抓到完整回执；部分回复已发送，请人工补齐' if partial
+                    else '连续 3 次未抓到发送回执，请人工核实',
+                    'agent_handoff', request_id, time.time())
+                db.execute(
                     "UPDATE conversations SET manual=1,reason=?,rounds=rounds+? WHERE id=?",
-                    ('reply_partially_sent' if partial else 'send_result_conflict',
+                    ('reply_partially_sent' if partial else 'send_result_unverified',
                      1 if partial else 0, row['conversation']))
             results.append({'state': 'needs_human', 'request_id': request_id,
                             'sent_segments': len(matched)})
         return results
 
     def respond(self, request_id, version, action, text='', sources=None,
-                segments=None, handoff=None, items=None):
+                segments=None, handoff=None, items=None, handoffs=None,
+                topic_guided=False, wechat_guided=False):
         if action not in ('reply', 'manual'):
             raise ValueError('action_must_be_reply_or_manual')
         if action == 'reply' and (not isinstance(text, str) or not text.strip() or len(text) > 1000):
@@ -539,6 +696,22 @@ class Store:
                       'sources': sources or []}
             if items:
                 stored['items'] = items
+            notes = handoffs or ([handoff] if isinstance(handoff, dict) else [])
+            if action == 'reply':
+                sent_groups = items or [{'handoff': handoff}]
+                if wechat_guided:
+                    stored['wechat_guided'] = True
+                if any((group.get('handoff') or {}).get('source') == 'knowledge_gap'
+                       for group in sent_groups):
+                    stored['includes_fallback'] = True
+                    if topic_guided:
+                        stored['topic_guided'] = True
+            if notes:
+                stored['handoffs'] = [
+                    dict(note, question=note.get('question') or
+                         candidate_question(payload.get('snapshot') or {}))
+                    for note in notes
+                ]
             db.execute('UPDATE requests SET state=?,answer=?,updated=? WHERE id=?',
                        ('ready' if action == 'reply' else 'manual',
                         json.dumps(stored, ensure_ascii=False),
@@ -548,7 +721,7 @@ class Store:
                 info = handoff if isinstance(handoff, dict) else {}
                 handoff_row = (
                     row['conversation'],
-                    candidate_question(payload.get('snapshot') or {}),
+                    info.get('question') or candidate_question(payload.get('snapshot') or {}),
                     str(info.get('reason') or answer_text or '需要人工判断'),
                     str(info.get('source') or (
                         'agent_handoff' if action == 'manual' else 'knowledge_gap')),
@@ -559,19 +732,18 @@ class Store:
         return {'state': 'ready' if action == 'reply' else 'manual', 'request_id': request_id}
 
     def record_handoff(self, conversation, question, reason, source, request_id=''):
-        now = time.time()
         with self.db() as db:
-            row = db.execute(
-                'SELECT created FROM handoffs WHERE conversation=?', (conversation,)
-            ).fetchone()
-            created = row['created'] if row else now
-            db.execute(
-                'INSERT OR REPLACE INTO handoffs '
-                '(conversation,question,reason,source,request,created,updated) '
-                'VALUES(?,?,?,?,?,?,?)',
-                (conversation, question, reason, source, request_id, created, now),
-            )
+            self.write_handoff(db, conversation, question, reason, source, request_id, time.time())
         return {'state': 'recorded', 'conversation_id': conversation}
+
+    @staticmethod
+    def write_handoff(db, conversation, question, reason, source, request_id, now):
+        db.execute(
+            'INSERT INTO handoffs(conversation,question,reason,source,request,created,updated) '
+            'VALUES(?,?,?,?,?,?,?) ON CONFLICT(conversation) DO UPDATE SET '
+            'question=excluded.question,reason=excluded.reason,source=excluded.source,'
+            'request=excluded.request,updated=excluded.updated',
+            (conversation, question, reason, source, request_id, now, now))
 
     def latest_handoff(self, conversation):
         with self.db() as db:
@@ -636,7 +808,6 @@ class Store:
     def adopt_conversation(self, request_id, snapshot):
         """Rebind a pending/ready request after BOSS changes the row runtime id."""
         self.validate(snapshot)
-        version = self.version(snapshot)
         with self.db() as db:
             r = db.execute('SELECT * FROM requests WHERE id=?', (request_id,)).fetchone()
             if not r or r['state'] not in ('pending', 'ready'):
@@ -651,6 +822,10 @@ class Store:
             new_id = snapshot['conversation_id']
             if old_id == new_id:
                 return {'state': 'unchanged', 'conversation_id': new_id}
+            previous = dict(previous, conversation_id=new_id)
+            if snapshot['messages'][:len(previous['messages'])] != previous['messages']:
+                raise ValueError('adopted_conversation_history_mismatch')
+            version = self.version(previous)
             old = db.execute('SELECT * FROM conversations WHERE id=?', (old_id,)).fetchone()
             current = db.execute('SELECT * FROM conversations WHERE id=?', (new_id,)).fetchone()
             manual = max(int(old['manual']) if old else 0,
@@ -664,7 +839,7 @@ class Store:
                 'INSERT INTO conversations(id,job,version,snapshot,manual,reason,rounds) '
                 'VALUES(?,?,?,?,?,?,?)',
                 (new_id, snapshot['job_id'], version,
-                 json.dumps(snapshot, ensure_ascii=False), manual, reason, rounds))
+                 json.dumps(previous, ensure_ascii=False), manual, reason, rounds))
             for receipt in db.execute(
                     'SELECT message,request FROM receipts WHERE conversation=?',
                     (old_id,)).fetchall():
@@ -672,7 +847,7 @@ class Store:
                            (receipt['message'], new_id, snapshot['job_id'],
                             receipt['request']))
             db.execute('DELETE FROM receipts WHERE conversation=?', (old_id,))
-            payload.update(snapshot=snapshot, version=version)
+            payload.update(snapshot=previous, version=version)
             db.execute(
                 'UPDATE requests SET conversation=?,version=?,payload=?,updated=? '
                 'WHERE id=?',
@@ -680,9 +855,38 @@ class Store:
                  time.time(), request_id))
         return {'state': 'adopted', 'conversation_id': new_id}
 
+    def completed_questions(self, conversation):
+        """Only a platform-confirmed reply settles an automatic question."""
+        with self.db() as db:
+            rows = db.execute(
+                "SELECT answer FROM requests WHERE conversation=? AND state='sent' AND answer IS NOT NULL "
+                "AND EXISTS (SELECT 1 FROM receipts WHERE request=requests.id AND conversation=?) "
+                "ORDER BY updated DESC LIMIT 50", (conversation, conversation))
+            notes = []
+            for row in rows:
+                answer = json.loads(row['answer'])
+                notes.extend(question for group in answer.get('items') or []
+                             for question in group.get('answered_questions') or [])
+                if answer.get('includes_fallback'):
+                    notes.extend(dict(note, fallback=True) for note in answer.get('handoffs') or []
+                                 if note.get('source') == 'knowledge_gap' and note.get('question'))
+        return notes
+
+    def recent_reply_rounds(self, conversation):
+        with self.db() as db:
+            rows = db.execute(
+                "SELECT answer FROM requests WHERE conversation=? AND state='sent' "
+                "AND EXISTS (SELECT 1 FROM receipts WHERE request=requests.id AND conversation=?) "
+                "ORDER BY updated DESC, rowid DESC LIMIT 2", (conversation, conversation)).fetchall()
+        return [
+            {key: bool(answer.get(key)) for key in
+             ('includes_fallback', 'topic_guided', 'wechat_guided')}
+            for row in rows for answer in [json.loads(row['answer'] or '{}')]
+        ]
+
     def ready(self):
         with self.db() as db:
-            rows = db.execute("SELECT * FROM requests WHERE state='ready' ORDER BY created LIMIT 20").fetchall()
+            rows = db.execute("SELECT * FROM requests WHERE state='ready' ORDER BY created, rowid LIMIT 20").fetchall()
             return [dict(r) for r in rows]
 
     def exchange_counts(self, conversation):
@@ -718,15 +922,45 @@ class Store:
             return 'phone'
         return ''
 
+    def fallback_exchange_kind(self, conversation):
+        """Fallback prompts also follow WeChat-then-phone, never WeChat twice."""
+        counts = self.exchange_counts(conversation)
+        if not counts.get('wechat'):
+            return 'wechat'
+        if not counts.get('phone'):
+            return 'phone'
+        return ''
+
+    def usable_exchange_kind(self, conversation, kind, adapter):
+        """Skip a disabled WeChat button and use phone on the second request."""
+        counts = self.exchange_counts(conversation)
+        if kind == 'wechat' and counts.get('wechat'):
+            kind = 'phone'
+        if kind == 'wechat' and hasattr(adapter, 'exchange_target'):
+            try:
+                target = adapter.exchange_target('wechat')
+                if target.get('state') == 'target' and target.get('enabled') is False:
+                    kind = 'phone'
+            except Exception:
+                pass
+        if kind and counts.get(kind):
+            return ''
+        return kind
+
     def dispatch(self, request_id, fresh, adapter, enabled=False):
         self.validate(fresh)
         with self.db() as db:
             r = db.execute('SELECT * FROM requests WHERE id=?', (request_id,)).fetchone()
             if not r or r['state'] != 'ready':
                 return {'state': 'not_ready'}
+            reset = db.execute(
+                "SELECT value FROM settings WHERE key='overlay_reply_current'").fetchone()
+            if reset and reset['value']:
+                return {'state': 'blocked'}
             c = db.execute('SELECT * FROM conversations WHERE id=?', (r['conversation'],)).fetchone()
             control = db.execute("SELECT value FROM settings WHERE key='control'").fetchone()[0]
-            if not enabled or control != 'running' or c['manual']:
+            if not enabled or control != 'running' or c['manual'] or db.execute(
+                    "SELECT 1 FROM requests WHERE state='sending' LIMIT 1").fetchone():
                 return {'state': 'blocked'}
             if (fresh['conversation_id'] != r['conversation'] or fresh['job_id'] != c['job']
                     or self.version(fresh) != r['version'] or fresh.get('draft', '').strip()):
@@ -738,7 +972,8 @@ class Store:
         try:
             existing_ids = {m['id'] for m in fresh['messages']}
             groups = []
-            for item in answer.get('items') or []:
+            items = answer.get('items') or []
+            for item in items:
                 group = [s for s in (item.get('segments') or [item.get('text', '')]) if s]
                 if group:
                     groups.append(group)
@@ -792,12 +1027,25 @@ class Store:
                                (message_id, r['conversation'], c['job'], request_id))
                 db.execute("UPDATE requests SET state='sent',updated=? WHERE id=?", (time.time(), request_id))
                 db.execute('UPDATE conversations SET rounds=rounds+1 WHERE id=?', (r['conversation'],))
-            exchange = self.exchange_kind(r['conversation'], answer.get('text') or '')
+            if answer.get('includes_fallback'):
+                exchange = self.fallback_exchange_kind(r['conversation'])
+            else:
+                exchange = self.exchange_kind(r['conversation'], answer.get('text') or '')
+            exchange = self.usable_exchange_kind(r['conversation'], exchange, adapter)
+            if exchange:
+                from reply_records import extract_contacts
+
+                contacts = extract_contacts([
+                    message for message in fresh['messages']
+                    if message.get('role') == 'candidate'])
+                if (contacts.get(exchange) or {}).get('value'):
+                    exchange = ''
             exchange_result = None
             if exchange and hasattr(adapter, 'click_exchange'):
                 try:
                     exchange_result = adapter.click_exchange(exchange)
-                    self.record_exchange(r['conversation'], exchange)
+                    if exchange_result.get('state') in ('exchange_sent', 'exchange_clicked'):
+                        self.record_exchange(r['conversation'], exchange)
                 except Exception as exc:
                     exchange_result = {
                         'state': 'error', 'kind': exchange,
@@ -808,9 +1056,22 @@ class Store:
         except Exception as exc:
             with self.db() as db:
                 reason = str(exc) or type(exc).__name__
-                db.execute("UPDATE requests SET state='unknown',reason=?,updated=? WHERE id=?", (reason, time.time(), request_id))
-                db.execute("UPDATE settings SET value='paused' WHERE key='control'")
-            return {'state': 'unknown', 'request_id': request_id}
+                if reason in ('human_quote_present', 'quote_preview_unverified'):
+                    db.execute("UPDATE requests SET state='cancelled',reason=?,updated=? WHERE id=?",
+                               (reason, time.time(), request_id))
+                    db.execute("UPDATE conversations SET manual=1,reason=? WHERE id=?",
+                               (reason, r['conversation']))
+                    self.write_handoff(db, r['conversation'], self.unconfirmed_question(answer, fresh),
+                                       '引用草稿需要人工核实', 'agent_handoff', request_id, time.time())
+                    return {'state': 'manual', 'request_id': request_id}
+                if reason == 'pre_send_context_changed':
+                    db.execute("UPDATE requests SET state='ready',reason=?,updated=? "
+                               "WHERE id=? AND state='sending'", (reason, time.time(), request_id))
+                    return {'state': 'needs_refresh', 'request_id': request_id}
+                changed = db.execute(
+                    "UPDATE requests SET state='unknown',reason=?,verify_attempts=0,updated=? "
+                    "WHERE id=? AND state='sending'", (reason, time.time(), request_id)).rowcount
+            return {'state': 'unknown' if changed else 'sent', 'request_id': request_id}
 
     def resolve(self, request_id, outcome, message_id=''):
         if outcome not in ('sent', 'not_sent') or (outcome == 'sent' and not message_id):

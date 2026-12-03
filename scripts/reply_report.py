@@ -119,7 +119,6 @@ def _maybe_export_snapshot(records_root, force=False):
 
 class ReportHandler(BaseHTTPRequestHandler):
     records_root = None
-    template = b''
 
     def _send(self, status, body, content_type):
         self.send_response(status)
@@ -132,7 +131,8 @@ class ReportHandler(BaseHTTPRequestHandler):
     def do_GET(self):
         path = self.path.split('?', 1)[0]
         if path in ('/', '/index.html'):
-            self._send(200, self.template, 'text/html; charset=utf-8')
+            template = Path(__file__).with_name('reply_report.html').read_bytes()
+            self._send(200, template, 'text/html; charset=utf-8')
             return
         if path == '/api/data':
             body = json.dumps(
@@ -153,8 +153,6 @@ class ReportHandler(BaseHTTPRequestHandler):
 
 
 def serve(port, state_dir, records_root=None):
-    template_path = Path(__file__).with_name('reply_report.html')
-    ReportHandler.template = template_path.read_bytes()
     ReportHandler.records_root = records_root
     _maybe_export_snapshot(records_root, force=True)
     stop_exports = threading.Event()

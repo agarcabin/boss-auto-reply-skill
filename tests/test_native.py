@@ -1,15 +1,179 @@
 import sys
 import unittest
+from types import SimpleNamespace
+from unittest.mock import Mock
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / 'scripts'))
 from native_uia import (Bridge, classify_message, is_platform_notice_text,
-                        normalized_editor_text, parse_contact_texts,
+                        is_closed_conversation_text,
+                        normalized_editor_text, parse_contact_texts, parse_job_card_texts,
                         recover_inventory_title)
-from reply_overlay import button_geometry
+from reply_overlay import BUTTON_WIDTH, button_geometry
 
 
 class NativeParserTests(unittest.TestCase):
+    def test_receipt_preview_requires_exact_tail_same_thread_and_empty_editor(self):
+        b = Bridge.__new__(Bridge)
+        b.cfg = {'profile': {'item_class': 'row', 'name_class': 'header',
+                             'editor_class': 'editor', 'message_class': 'message'}}
+        root = object()
+        pane = SimpleNamespace(CurrentClassName='conversation-message')
+        row = SimpleNamespace(CurrentIsOffscreen=False)
+        marker = SimpleNamespace(CurrentClassName='geek-item selected')
+        header = SimpleNamespace(CurrentIsOffscreen=False)
+        editor = SimpleNamespace(CurrentIsOffscreen=False)
+        messages = [SimpleNamespace(id='old', role='candidate', text='上班时间', CurrentIsOffscreen=False),
+                    SimpleNamespace(id='new', role='recruiter', text='早上八点', CurrentIsOffscreen=False)]
+        b.bound = lambda: root
+        b.exact_class_elements = lambda root, token: SimpleNamespace(
+            Length=len(parts[token]), GetElement=parts[token].__getitem__)
+        parts = {'row': [row], 'header': [header], 'editor': [editor], 'message': messages}
+        b.walker = SimpleNamespace(GetFirstChildElement=lambda _: marker,
+                                   GetParentElement=lambda _: pane, GetLastChildElement=lambda _: messages[-1])
+        b.rid = id
+        b.contact_id = Mock(return_value='thread')
+        b.contact_fields = lambda _: {'candidate_name': '测试', 'job_title': '岗位'}
+        b.text_values = lambda _: ['测试']
+        b.editor_text = Mock(return_value='')
+        b.message_role = lambda node: node.role
+        b.message_body = lambda node: node.text
+        b.identity = lambda node, text: node.id
+        before = {'candidate_name': '测试', 'job_title': '岗位', 'conversation_id': 'thread',
+                  'messages': [{'id': 'old', 'role': 'candidate', 'text': '上班时间'}]}
+        self.assertEqual(b.receipt_preview(before, '早上八点')['id'], 'new')
+        messages[-1].text = '测试:\n上班时间\n早上八点'
+        quoted = b.receipt_preview(before, '早上八点')
+        self.assertEqual(quoted['id'], 'new')
+        self.assertEqual(quoted['text'], '测试:\n上班时间\n早上八点')
+        messages[-1].text = '早上八点'
+        self.assertIsNone(b.receipt_preview(before, '九点'))
+        b.editor_text.return_value = '人工草稿'
+        self.assertIsNone(b.receipt_preview(before, '早上八点'))
+        b.editor_text.return_value = ''
+        b.contact_id.return_value = 'other-thread'
+        self.assertIsNone(b.receipt_preview(before, '早上八点'))
+        b.contact_id.return_value = 'thread'
+        messages.insert(1, SimpleNamespace(id='interleaved', role='candidate', text='宿舍呢', CurrentIsOffscreen=False))
+        self.assertIsNone(b.receipt_preview(before, '早上八点'))
+
+    def test_receipt_preview_miss_falls_back_to_full_snapshot(self):
+        b = Bridge.__new__(Bridge)
+        b.receipt_preview = Mock(return_value=None)
+        prior = {'conversation_id': 'thread', 'messages': [{'id': 'old', 'role': 'candidate', 'text': '你好'}]}
+        receipt = {'id': 'new', 'role': 'recruiter', 'text': '您好'}
+        complete = dict(prior, messages=[*prior['messages'], receipt], draft='')
+        b.snapshot = Mock(return_value=complete)
+        self.assertEqual(b.await_send_receipt(prior, '您好'), (receipt, complete))
+        b.snapshot.assert_called_once()
+        b.snapshot.reset_mock()
+        b.receipt_preview.return_value = receipt
+        self.assertEqual(b.await_send_receipt(prior, '您好'), (receipt, complete))
+        b.snapshot.assert_not_called()
+
+    def test_quoted_reply_body_matches_the_sent_segment(self):
+        from reply_records import reply_text_matches
+        self.assertTrue(reply_text_matches('史佳玲:\n你好还在吗\n在的', '在的'))
+        self.assertFalse(reply_text_matches('你好还在吗\n在的', '在的'))
+        self.assertFalse(reply_text_matches('史佳玲:\n你好还在吗', '你好还在吗'))
+
+    def test_draft_context_change_distinguishes_first_submit_from_partial_send(self):
+        bridge = Bridge.__new__(Bridge)
+        bridge.clear_draft = Mock()
+        before = {'conversation_id': 'current', 'job_id': 'job', 'candidate_name': '测试'}
+        fresh = dict(before, draft='自动草稿')
+        with self.assertRaisesRegex(ValueError, '^pre_send_context_changed$'):
+            bridge.abort_before_submit(fresh, before, '自动草稿', prior_submit=False)
+        bridge.clear_draft.assert_called_once_with('自动草稿')
+        with self.assertRaisesRegex(ValueError, '^context_changed_during_typing$'):
+            bridge.abort_before_submit(dict(fresh, draft='人工草稿'), before, '自动草稿', prior_submit=True)
+        bridge.clear_draft.assert_called_once()
+
+    def test_multi_part_send_requires_unchanged_context_between_segments(self):
+        before = {'conversation_id': 'test', 'job_id': 'job', 'messages': [
+            {'id': 'question', 'role': 'candidate', 'text': '你好'}]}
+        receipt = {'id': 'receipt', 'role': 'recruiter', 'text': '您好'}
+        after = dict(before, messages=[*before['messages'], receipt])
+        Bridge.verify_batch_continuation(before, after, ['receipt'])
+        after['messages'].append({'id': 'new', 'role': 'candidate', 'text': '在哪上班'})
+        with self.assertRaisesRegex(ValueError, 'context_changed_between_reply_segments'):
+            Bridge.verify_batch_continuation(before, after, ['receipt'])
+
+    def test_closed_conversation_notice_is_recognized(self):
+        self.assertTrue(is_closed_conversation_text('沟通职位已关闭，打开职位可吸引更多牛人'))
+        self.assertFalse(is_closed_conversation_text('请问这个职位什么时候关闭'))
+
+    def test_new_conversation_job_can_be_verified_by_its_job_card(self):
+        bridge = Bridge.__new__(Bridge)
+        bridge.cfg = {'profile': {'job_class': 'position-name', 'message_root_class': 'conversation-main'}}
+        bridge.single_text = Mock(side_effect=ValueError('native_control_not_unique:position-name'))
+        bridge.one = Mock(return_value='conversation')
+        cards = [SimpleNamespace(CurrentName='12月2日 沟通的职位-普工操作/五险一金/包吃住')]
+        bridge.nodes = lambda root, token, visible=False: cards if token == 'message-card-top-title' else []
+        self.assertEqual(bridge.conversation_job_title('root'), '普工操作/五险一金/包吃住')
+        cards.append(SimpleNamespace(CurrentName='12月1日 沟通的职位-其他岗位'))
+        with self.assertRaisesRegex(ValueError, 'job_title_not_unique'):
+            bridge.conversation_job_title('root')
+
+    def test_bottom_exchange_bar_is_accepted_through_native_invoke(self):
+        for notice in ('对方希望和您交换微信，您是否同意',
+                       '对方想和您交换电话，您是否同意',
+                       '对方想发送附件简历给您，您是否同意'):
+            with self.subTest(notice=notice):
+                self.assert_exchange_accepted(notice)
+
+    def assert_exchange_accepted(self, notice):
+        expected_kind = ('换微信' if '微信' in notice else
+                         '换电话' if '电话' in notice else '求简历')
+        request = SimpleNamespace(
+            CurrentName=notice,
+            CurrentControlType=50020, CurrentIsOffscreen=False,
+            CurrentBoundingRectangle=SimpleNamespace(left=0, top=400, right=250, bottom=450))
+        button = SimpleNamespace(
+            CurrentName='同意', CurrentControlType=50005, CurrentIsOffscreen=False,
+            CurrentBoundingRectangle=SimpleNamespace(left=260, top=400, right=320, bottom=450))
+        history = SimpleNamespace(CurrentName=notice, CurrentControlType=50020,
+                                  CurrentIsOffscreen=False)
+        nodes = [request, button, history]
+        bar = SimpleNamespace(CurrentClassName='notice-list notice-blue-list')
+        bridge = Bridge.__new__(Bridge)
+        bridge.cfg = {'profile': {}}
+        bridge.bound = lambda: 'root'
+        bridge.all = lambda root: nodes
+        bridge.walker = SimpleNamespace(GetParentElement=lambda node: bar
+                                        if node is request or node is button else None)
+        bridge.rid = lambda bar: 'bar'
+        invoke = Mock()
+        invoke.Invoke.side_effect = lambda: nodes.__setitem__(slice(None), [history])
+        bridge.pattern = Mock(return_value=invoke)
+        bridge.confirm_exchange_dialog = Mock(return_value=None)
+        result = bridge.accept_exchange_request()
+        self.assertEqual(result['state'], 'accepted')
+        invoke.Invoke.assert_called_once()
+        bridge.confirm_exchange_dialog.assert_called_once_with(expected_kind)
+
+    def test_phone_confirm_accepts_mobile_wording(self):
+        dialog = SimpleNamespace(
+            CurrentIsOffscreen=False,
+            CurrentBoundingRectangle=SimpleNamespace(left=100, top=100, right=300, bottom=140))
+        confirm = SimpleNamespace(
+            CurrentIsOffscreen=False,
+            CurrentBoundingRectangle=SimpleNamespace(left=310, top=150, right=370, bottom=190))
+        bridge = Bridge.__new__(Bridge)
+        bridge.cfg = {'binding': {'hwnd': 1}}
+        bridge.bound = lambda: 'root'
+        bridge.find_all_named = Mock(
+            side_effect=lambda root, text: [dialog] if text == '确定与对方交换手机吗？'
+            else [confirm] if text == '确定' else [])
+        bridge.click_node_center = Mock(return_value='screen_click')
+        self.assertEqual(bridge.confirm_exchange_dialog('换电话'), 'screen_click')
+
+    def test_closed_conversation_never_accepts_exchange(self):
+        bridge = Bridge.__new__(Bridge)
+        bridge.bound = lambda: 'root'
+        bridge.conversation_closed = lambda root: True
+        self.assertEqual(bridge.accept_exchange_request()['state'], 'closed')
+
     def test_contact_row_with_unread_count(self):
         fields = parse_contact_texts(['1', '11月20日', '小张', '普工/操作工', '两班倒吗'])
         self.assertEqual(fields['unread'], '1')
@@ -35,6 +199,56 @@ class NativeParserTests(unittest.TestCase):
         with self.assertRaises(ValueError):
             parse_contact_texts(['小张', '普工/操作工', '两班倒吗'])
 
+    def calibration_bridge(self):
+        bridge = Bridge.__new__(Bridge)
+        bridge.cfg = {'profile': {'editor_class': 'editor', 'list_class': 'inbox',
+                                  'item_class': 'row', 'unread_class': 'badge'}}
+        bridge.bound = Mock(return_value='root')
+        bridge.one = Mock(return_value='inbox')
+        bridge.nodes = Mock(side_effect=lambda root, token, visible=False: {
+            ('root', 'editor'): [],
+            ('inbox', 'row'): ['numeric_badge', 'visual_badge', 'read'],
+            ('visual_badge', 'badge'): ['badge'],
+        }.get((root, token), []))
+        bridge.contact_fields = Mock(side_effect=lambda row: {
+            'unread': '2' if row == 'numeric_badge' else '', 'preview': '消息'})
+        bridge.contact_id = Mock(side_effect=lambda fields, row: row)
+        bridge.invoke = Mock()
+        return bridge
+
+    def test_draft_calibration_selects_a_read_conversation(self):
+        bridge = self.calibration_bridge()
+        self.assertEqual(bridge.open_read_calibration_chat(), 'read')
+        bridge.invoke.assert_called_once_with('read')
+
+    def test_draft_calibration_leaves_an_all_unread_list_untouched(self):
+        bridge = self.calibration_bridge()
+        bridge.contact_fields.return_value = {'unread': '1', 'preview': '消息'}
+        bridge.contact_fields.side_effect = None
+        bridge.type_editor_text = Mock()
+        with self.assertRaisesRegex(ValueError, 'draft_test_no_read_conversation'):
+            bridge.draft_test('测试输入')
+        bridge.invoke.assert_not_called()
+        bridge.type_editor_text.assert_not_called()
+
+    def test_draft_calibration_refuses_an_existing_human_draft(self):
+        bridge = self.calibration_bridge()
+        bridge.nodes = Mock(return_value=['editor'])
+        bridge.editor_text = Mock(return_value='人工草稿')
+        with self.assertRaisesRegex(ValueError, 'human_draft_present'):
+            bridge.open_read_calibration_chat()
+        bridge.invoke.assert_not_called()
+
+    def test_inbox_counts_do_not_navigate_on_a_nonzero_menu_badge(self):
+        bridge = self.calibration_bridge()
+        bridge.listing_records = Mock(return_value=[{'unread': True}, {'unread': False}])
+        bridge.menu_unread_count = Mock(return_value=12)
+        self.assertEqual(bridge.inbox_counts(), {
+            'visible_conversation_count': 2, 'visible_unread_conversation_count': 1,
+            'menu_unread_count': 12})
+        bridge.listing_records.assert_called_once_with(visible_only=True)
+        bridge.invoke.assert_not_called()
+
     def test_empty_editor_object_replacement_is_ignored(self):
         self.assertEqual(normalized_editor_text('\ufeff\ufffc\u200b\r\n'), '')
         self.assertEqual(normalized_editor_text('测试回复\ufffc'), '测试回复')
@@ -51,6 +265,14 @@ class NativeParserTests(unittest.TestCase):
             recover_inventory_title('年前结清+装配普工+吃住无忧集温州 (6-7K)',
                                     ['集', '温州', ' (6-7K)']),
             '年前结清+装配普工+吃住无忧')
+
+    def test_job_management_card_exposes_company(self):
+        card = parse_job_card_texts([
+            '白班/临时工 22 元计时+年前结清', '集', '美硕科技', '温州',
+            '经验不限', '学历不限', '7000-7500元/月', '开放中'])
+        self.assertEqual(card['company'], '美硕科技')
+        self.assertEqual(card['city'], '温州')
+        self.assertEqual(card['status'], 'active')
 
     def test_message_direction_uses_direct_native_children(self):
         self.assertEqual(classify_message(
@@ -92,11 +314,12 @@ class NativeParserTests(unittest.TestCase):
         bridge.editor_text = lambda editor: '第一句结束。'
         bridge.wait_editor_text('editor', '第一句结束。 ')
 
-    def test_overlay_has_five_action_buttons_in_requested_order(self):
+    def test_overlay_has_room_for_six_action_buttons(self):
         geometry = button_geometry()
-        self.assertEqual(len(geometry['widths']), 5)
-        self.assertGreaterEqual(sum(geometry['widths']) + geometry['gap'] * 4,
-                                280)
+        self.assertEqual(len(geometry['widths']), 6)
+        self.assertLessEqual(
+            geometry['x'] + sum(geometry['widths']) + geometry['gap'] * 5,
+            BUTTON_WIDTH)
 
     def test_boss_login_notice_is_confirmed_via_native_button(self):
         class Node:

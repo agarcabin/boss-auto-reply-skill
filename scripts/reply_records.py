@@ -16,13 +16,36 @@ DEFAULT_ROOT = Path.home() / 'Desktop/自动招呼/03 回复记录'
 ACCOUNT_FALLBACK = '未命名账号'
 _LOCK = threading.Lock()
 
+
+def reply_text_matches(body, text):
+    """Match a segment even when BOSS prefixes it with a quoted candidate message."""
+    body = str(body or '').strip()
+    text = str(text or '').strip()
+    if not body or not text:
+        return False
+    if body == text:
+        return True
+    lines = [line.strip() for line in body.splitlines() if line.strip()]
+    if len(lines) < 2:
+        return False
+    if lines[-1] != text:
+        return False
+    header = re.fullmatch(r'.{1,40}[:：]\s*(.*)', lines[0])
+    if not header:
+        return False
+    return len(lines) >= 3 or bool(header.group(1).strip())
+
+
 _WECHAT = re.compile(
     r'(?:微信|wechat|weixin|vx|wx|v信|威信|薇信)'
-    r'\s*(?:号|账号|id|是|为)?\s*[:：=]?\s*'
-    r'([A-Za-z][A-Za-z0-9_-]{5,19})',
+    r'\s*(?:账号|号码|号|id)?\s*(?:是|为)?\s*[:：=]?\s*'
+    r'([A-Za-z][A-Za-z0-9_-]{5,19}|1[3-9]\d{9})(?![A-Za-z0-9_-])',
     re.IGNORECASE,
 )
 _PHONE = re.compile(r'(?<!\d)(1[3-9]\d(?:[ -]?\d){8})(?!\d)')
+_PHONE_LABEL = re.compile(
+    r'(?:手机(?:号码|号)?|电话(?:号码|号)?)\s*(?:是|为)?\s*[:：=]?\s*'
+    r'(1[3-9]\d(?:[ -]?\d){8})(?!\d)')
 _RESUME_ASK = re.compile(r'(?:发我|发一份|发送|发过来|给我).{0,6}简历')
 _RESUME_EXCHANGE = re.compile(
     r'(?:简历.{0,12}(?:发|传|给|附件|查收|收到|下载|上传|交换)|'
@@ -107,15 +130,28 @@ def _set_contact(contacts, key, value, role, at, evidence):
 
 def extract_contacts(messages, existing=None):
     contacts = json.loads(json.dumps(existing or {}, ensure_ascii=False))
+    previous_phone = contacts.get('phone') or {}
+    evidence = previous_phone.get('evidence') or ''
+    if (previous_phone.get('value')
+            and _wechat_value(evidence) == previous_phone['value']
+            and not _PHONE_LABEL.search(evidence)):
+        _set_contact(contacts, 'wechat', previous_phone['value'],
+                     previous_phone.get('role'), previous_phone.get('at'), evidence)
+        del contacts['phone']
     last_phone = ''
     for message in messages:
         text = message.get('text') or ''
         role = message.get('role') or ''
         at = message.get('first_seen') or ''
         phone = _phone_value(text)
+        wechat = _wechat_value(text)
+        labeled_phone = _PHONE_LABEL.search(text)
+        if labeled_phone:
+            phone = re.sub(r'\D', '', labeled_phone.group(1))
+        elif phone and phone == wechat:
+            phone = ''
         if phone:
             last_phone = phone
-        wechat = _wechat_value(text)
         same_number = re.search(r'微信.{0,6}(?:同号|同手机|一样)', text)
         if not wechat and (phone or last_phone) and same_number:
             wechat = phone or last_phone
@@ -124,7 +160,20 @@ def extract_contacts(messages, existing=None):
         resume = _resume_value(text, role)
         if resume:
             _set_contact(contacts, 'resume', resume, role, at, text)
+    for key in ('wechat', 'phone'):
+        if contacts.get(key):
+            contacts[key]['channel'] = key
     return contacts
+
+
+def latest_reply_time(record):
+    observed = next((message.get('first_seen') for message in reversed(record.get('messages') or [])
+                     if _message_role(message) == 'recruiter' and message.get('first_seen')), '')
+    return max(observed, record.get('last_reply_time') or '')
+
+
+def handoff_notes(record):
+    return record.get('handoffs') or ([record['handoff']] if record.get('handoff') else [])
 
 
 def _empty_record(snapshot, account):
@@ -138,6 +187,7 @@ def _empty_record(snapshot, account):
         'job_title': snapshot.get('job_title', ''),
         'first_message_time': '',
         'last_message_time': '',
+        'last_reply_time': '',
         'first_message_role': '',
         'initiation': '',
         'messages': [],
@@ -146,6 +196,7 @@ def _empty_record(snapshot, account):
         'reply_count': 0,
         'reply_status': 'complete',
         'handoff': None,
+        'handoffs': [],
     }
 
 
@@ -169,6 +220,7 @@ def _markdown(record):
         f"- BOSS 账号：{record.get('account') or ACCOUNT_FALLBACK}",
         f"- 会话 ID：{record.get('conversation_id') or ''}",
         f"- 首次沟通：{_display_time(record.get('first_message_time'))}",
+        f"- 最新回复：{_display_time(latest_reply_time(record))}",
         f"- 消息发起方：{record.get('initiation') or '未判断'}",
         f"- 微信：{(contacts.get('wechat') or {}).get('value') or '否'}",
         f"- 手机号：{(contacts.get('phone') or {}).get('value') or '否'}",
@@ -185,8 +237,7 @@ def _markdown(record):
         lines.append(
             f"{index}. {_display_time(message.get('first_seen'))} {role}：{text}"
         )
-    handoff = record.get('handoff') or {}
-    if handoff:
+    for handoff in handoff_notes(record):
         lines.extend([
             '',
             '## 未完全回复 / 需人工',
@@ -212,7 +263,7 @@ class Recorder:
         except (OSError, ValueError):
             return {}
 
-    def record(self, snapshot, first_seen_hint='', handoff=None):
+    def record(self, snapshot, first_seen_hint='', handoff=None, handoffs=(), last_reply_hint=''):
         if not isinstance(snapshot, dict) or not snapshot.get('conversation_id'):
             return {'state': 'ignored', 'reason': 'snapshot_missing_conversation'}
         cid = str(snapshot['conversation_id'])
@@ -226,6 +277,12 @@ class Recorder:
             now = _now()
             changed = False
             messages = record.get('messages') or []
+            for message in messages:
+                raw = message.pop('raw_text', None)
+                if message.pop('quote', None) is not None or raw:
+                    if raw:
+                        message['text'] = raw
+                    changed = True
             incoming = [
                 message for message in (snapshot.get('messages') or [])
                 if isinstance(message, dict) and message.get('id')
@@ -312,9 +369,32 @@ class Recorder:
                     1 for message in messages if _message_role(message) == 'recruiter'
                 ),
             }
-            effective_handoff = handoff or record.get('handoff')
-            metadata['handoff'] = effective_handoff or None
-            metadata['reply_status'] = 'needs_human' if effective_handoff else 'complete'
+            metadata['last_reply_time'] = max(last_reply_hint, latest_reply_time(dict(record, messages=messages)))
+            notes = {}
+            candidates = [m for m in messages if _message_role(m) == 'candidate']
+            previous_notes = [*handoff_notes(record), *handoffs]
+            if handoff and not any(
+                    all(note.get(key) == handoff.get(key) for key in ('question', 'reason', 'at'))
+                    for note in previous_notes):
+                previous_notes.append(handoff)
+            for note in previous_notes:
+                note = dict(note)
+                question = note.get('question') or ''
+                if question:
+                    matches = [m for m in candidates
+                               if m.get('text', '').strip() == question.strip()]
+                    matched = next((m for m in matches if m.get('id') == note.get('message_id')), None)
+                    if not matched:
+                        matched = next((m for m in reversed(matches)
+                                        if (m.get('first_seen') or '') <= (note.get('at') or now)), None)
+                    if matched:
+                        note['message_id'] = matched['id']
+                key = ((note['message_id'], question) if note.get('message_id')
+                       else (question, note.get('reason'), note.get('at')))
+                notes.setdefault(key, note)
+            metadata['handoffs'] = sorted(notes.values(), key=lambda note: note.get('at') or '')
+            metadata['handoff'] = metadata['handoffs'][-1] if notes else None
+            metadata['reply_status'] = 'needs_human' if notes else 'complete'
             for key, value in metadata.items():
                 if record.get(key) != value:
                     record[key] = value
@@ -350,13 +430,38 @@ def load_all(root=None):
             continue
         if not isinstance(value, dict) or not value.get('conversation_id'):
             continue
+        value['last_reply_time'] = latest_reply_time(value)
+        value['handoffs'] = handoff_notes(value)
         value['_path'] = str(path)
         records.append(value)
     records.sort(
-        key=lambda item: item.get('first_message_time') or item.get('last_message_time') or '',
+        key=lambda item: item['last_reply_time'],
         reverse=True,
     )
     return records
+
+
+def repair_contacts(root=None):
+    updated = 0
+    with _LOCK:
+        records = load_all(root)
+        for record in records:
+            contacts = extract_contacts(record.get('messages') or [],
+                                        record.get('contacts'))
+            if contacts == record.get('contacts'):
+                continue
+            path = Path(record.pop('_path'))
+            record['contacts'] = contacts
+            temporary = path.with_name(path.name + '.tmp')
+            temporary.write_text(json.dumps(record, ensure_ascii=False, indent=2),
+                                 encoding='utf-8')
+            os.replace(temporary, path)
+            markdown = path.with_suffix('.md')
+            temporary = markdown.with_name(markdown.name + '.tmp')
+            temporary.write_text(_markdown(record), encoding='utf-8')
+            os.replace(temporary, markdown)
+            updated += 1
+    return {'scanned': len(records), 'updated': updated}
 
 
 def metrics(records):
@@ -385,11 +490,43 @@ def report_data(root=None):
     }
 
 
+def archived_fallbacks(payload, answer):
+    from cloud import DEFAULT_FALLBACK_REPLIES, _burst_indices, _smalltalk
+
+    if answer.get('handoffs'):
+        return answer['handoffs']
+    snapshot = payload.get('snapshot') or {}
+    messages = snapshot.get('messages') or []
+    questions = [messages[i] for i in _burst_indices(snapshot)
+                 if not _smalltalk(messages[i].get('text', ''))]
+    notes = [item['handoff'] for item in answer.get('items') or [] if item.get('handoff')]
+    known = {phrase + suffix for phrase in DEFAULT_FALLBACK_REPLIES
+             for suffix in ('', '，方便的话留个联系方式')}
+    if not notes and not answer.get('sources') and any(
+            text in known for text in answer.get('segments') or []):
+        notes = [{'source': 'knowledge_gap',
+                  'reason': '知识库无法确认该问题，已安排保底话术，等待人工补充'}]
+    if not notes or not questions:
+        return []
+    items = answer.get('items') or []
+    if items and len(questions) == len(items):
+        candidates = [(item['handoff'], question['text'], question.get('id'))
+                      for item, question in zip(items, questions) if item.get('handoff')]
+    else:
+        candidates = [(notes[0], '\n'.join(q['text'] for q in questions),
+                       questions[0].get('id') if len(questions) == 1 else None)]
+    return [dict(note, question=note.get('question') or question,
+                 message_id=note.get('message_id') or message_id)
+            for note, question, message_id in candidates]
+
+
 def backfill_from_store(db_path, account='', root=None):
     """Merge already-validated SQLite conversation snapshots into the record folder."""
     recorder = Recorder(account, root)
     snapshots = []
     hints = {}
+    sent_at = {}
+    archived = {}
     db = None
     try:
         db = sqlite3.connect(Path(db_path), timeout=5)
@@ -401,6 +538,14 @@ def backfill_from_store(db_path, account='', root=None):
                 if row['created'] is not None:
                     hints[row['conversation']] = datetime.fromtimestamp(
                         float(row['created'])).astimezone().isoformat(timespec='seconds')
+            for row in db.execute(
+                    "SELECT conversation,payload,answer,updated FROM requests "
+                    "WHERE state='sent' AND answer IS NOT NULL ORDER BY updated"):
+                cid = row['conversation']
+                at = datetime.fromtimestamp(row['updated']).astimezone().isoformat(timespec='seconds')
+                sent_at[cid] = at
+                notes = archived_fallbacks(json.loads(row['payload']), json.loads(row['answer']))
+                archived.setdefault(cid, []).extend(dict(note, at=at) for note in notes)
         except sqlite3.Error:
             pass
     except sqlite3.Error:
@@ -436,7 +581,9 @@ def backfill_from_store(db_path, account='', root=None):
         hint = min(possible) if possible else ''
         for snapshot in group:
             try:
-                recorder.record(snapshot, first_seen_hint=hint)
+                cid = snapshot['conversation_id']
+                recorder.record(snapshot, first_seen_hint=hint, handoffs=archived.get(cid, ()),
+                                last_reply_hint=sent_at.get(cid, ''))
             except Exception as exc:
                 errors.append(str(exc))
     return {

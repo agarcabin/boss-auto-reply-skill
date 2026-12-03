@@ -19,7 +19,7 @@ import screen_switch
 
 
 PANEL_WIDTH = 760
-BUTTON_WIDTH = 520
+BUTTON_WIDTH = 612
 PANEL_HEIGHT = 80
 PANEL_TOP = 6
 PANEL_ALPHA = 0.84
@@ -171,7 +171,7 @@ def launch(state_dir=None):
 
 def button_geometry():
     height = 64
-    widths = [118, 84, 84, 96, 84]
+    widths = [118, 84, 84, 84, 96, 84]
     return {'y': 8, 'height': height, 'gap': 8, 'x': 8, 'widths': widths}
 
 
@@ -210,13 +210,15 @@ class ReplyOverlay:
         geometry = button_geometry()
         self.rects = []
         self.texts = []
-        self.enabled = [False, False, False, True, False]
+        self.enabled = [False, True, False, False, True, False]
+        self.hovered_index = None
+        self.refresh_timer = None
         self.display_button = {'label': '副屏', 'color': 'yellow'}
         self.display_notice = ''
         self.display_notice_until = 0
         x = PANEL_WIDTH + geometry['x']
         for index, (label, width) in enumerate(
-                zip(('回复当前窗口', '暂停', '终止', '查看报告', '副屏'),
+                zip(('回复当前窗口', '设置', '暂停', '终止', '查看报告', '副屏'),
                     geometry['widths'])):
             x1 = x + sum(geometry['widths'][:index]) + geometry['gap'] * index
             x2 = x1 + width
@@ -231,11 +233,12 @@ class ReplyOverlay:
                                  lambda _event, i=index: self.hover(i, True))
             self.canvas.tag_bind(f'button-{index}', '<Leave>',
                                  lambda _event, i=index: self.hover(i, False))
-        self.canvas.tag_bind('button-0', '<Button-1>', lambda _event: self.reply_current())
-        self.canvas.tag_bind('button-1', '<Button-1>', lambda _event: self.toggle_pause())
-        self.canvas.tag_bind('button-2', '<Button-1>', lambda _event: self.stop())
-        self.canvas.tag_bind('button-3', '<Button-1>', lambda _event: self.open_report())
-        self.canvas.tag_bind('button-4', '<Button-1>', lambda _event: self.toggle_display())
+        actions = (self.reply_current, self.open_settings, self.toggle_pause,
+                   self.stop, self.open_report, self.toggle_display)
+        for index, action in enumerate(actions):
+            self.canvas.tag_bind(
+                f'button-{index}', '<Button-1>',
+                lambda _event, action=action: action())
         self.last_data = {}
         self.stopped_since = None
         self.requested_stop = False
@@ -287,15 +290,25 @@ class ReplyOverlay:
         return data
 
     def hover(self, index, hover):
+        if hover:
+            self.hovered_index = index
+        elif self.hovered_index == index:
+            self.hovered_index = None
+        self.paint_button(index)
+
+    def paint_button(self, index):
         enabled = self.enabled[index]
+        hover = self.hovered_index == index
         fill = BUTTON_ACTIVE_BG if enabled and hover else (BUTTON_BG if enabled else BUTTON_DISABLED_BG)
-        if index == 4 and enabled:
+        if index == 5 and enabled:
             fill = DISPLAY_BUTTON_COLORS[self.display_button['color']][bool(hover)]
         self.canvas.itemconfigure(self.rects[index], fill=fill)
+        self.canvas.itemconfigure(
+            self.texts[index], fill='#F4F7FA' if enabled else '#7C8A97')
 
     def toggle_pause(self):
         self.log_event('pause_button')
-        if not self.enabled[1]:
+        if not self.enabled[2]:
             self.log_event('pause_button_disabled')
             return
         try:
@@ -316,8 +329,8 @@ class ReplyOverlay:
             self.log_event('reply_current_button_disabled')
             return
         try:
-            Store(self.db_path).setting('overlay_reply_current', str(time.time()))
-            self.display_notice = '已请求立即检查并回复当前窗口'
+            result = Store(self.db_path).request_current_reply()
+            self.display_notice = f"已清空 {result['cancelled']} 个旧任务，优先回复当前窗口后重新检测左侧"
         except Exception as exc:
             self.display_notice = '回复当前窗口失败：' + str(exc)
         self.display_notice_until = time.time() + 10
@@ -432,7 +445,7 @@ class ReplyOverlay:
 
     def toggle_display(self):
         self.log_event('screen_button')
-        if not self.enabled[4]:
+        if not self.enabled[5]:
             self.log_event('screen_button_disabled')
             return
         try:
@@ -450,6 +463,9 @@ class ReplyOverlay:
         self.refresh()
 
     def refresh(self):
+        if self.refresh_timer is not None:
+            self.root.after_cancel(self.refresh_timer)
+            self.refresh_timer = None
         data = self.read()
         self.last_data = data
         control = data['control']
@@ -508,32 +524,14 @@ class ReplyOverlay:
             display_ok = True
         except Exception:
             self.display_button = {'label': '切屏', 'color': 'gray'}
-        self.enabled = [control == 'running', control in ('running', 'paused'),
+        self.enabled = [control == 'running', True,
+                        control in ('running', 'paused'),
                         control != 'stopped', True, display_ok]
-        self.canvas.itemconfigure(self.texts[0],
-                                  fill='#F4F7FA' if self.enabled[0] else '#7C8A97')
-        self.canvas.itemconfigure(self.rects[0],
-                                  fill=BUTTON_BG if self.enabled[0] else BUTTON_DISABLED_BG)
-        self.canvas.itemconfigure(self.texts[1],
-                                  text=('继续' if control == 'paused' else '暂停'),
-                                  fill='#F4F7FA' if self.enabled[1] else '#7C8A97')
-        self.canvas.itemconfigure(self.rects[1],
-                                  fill=BUTTON_BG if self.enabled[1] else BUTTON_DISABLED_BG)
-        self.canvas.itemconfigure(self.texts[2],
-                                  fill='#F4F7FA' if self.enabled[2] else '#7C8A97')
-        self.canvas.itemconfigure(self.rects[2],
-                                  fill=BUTTON_BG if self.enabled[2] else BUTTON_DISABLED_BG)
-        self.canvas.itemconfigure(self.texts[3],
-                                  fill='#F4F7FA' if self.enabled[3] else '#7C8A97')
-        self.canvas.itemconfigure(self.rects[3],
-                                  fill=BUTTON_BG if self.enabled[3] else BUTTON_DISABLED_BG)
-        self.canvas.itemconfigure(self.texts[4],
-                                  text=self.display_button['label'],
-                                  fill='#F4F7FA' if self.enabled[4] else '#7C8A97')
         self.canvas.itemconfigure(
-            self.rects[4],
-            fill=(DISPLAY_BUTTON_COLORS[self.display_button['color']][0]
-                  if self.enabled[4] else BUTTON_DISABLED_BG))
+            self.texts[2], text=('继续' if control == 'paused' else '暂停'))
+        self.canvas.itemconfigure(self.texts[5], text=self.display_button['label'])
+        for index in range(len(self.rects)):
+            self.paint_button(index)
         if control == 'stopped':
             if self.stopped_since is None:
                 self.stopped_since = time.monotonic()
@@ -543,7 +541,7 @@ class ReplyOverlay:
         else:
             self.stopped_since = None
         self.keep_topmost()
-        self.root.after(1000, self.refresh)
+        self.refresh_timer = self.root.after(1000, self.refresh)
 
 
 def main():

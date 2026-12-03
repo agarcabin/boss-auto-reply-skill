@@ -79,6 +79,45 @@ class RecordTests(unittest.TestCase):
         self.assertEqual(record['contacts']['phone']['value'], '13812345678')
         self.assertEqual(record['contacts']['wechat']['value'], '13812345678')
 
+    def test_numeric_wechat_card_keeps_wechat_channel_and_is_not_phone_exchange(self):
+        value = snapshot(messages=[{
+            'id': 'm1', 'role': 'candidate', 'kind': 'text',
+            'text': '13812345678\n候选人的微信号：13812345678\n复制微信号'}])
+        record = reply_records.Recorder('账号A', self.root).record(value)['record']
+        self.assertEqual(record['contacts']['wechat']['value'], '13812345678')
+        self.assertEqual(record['contacts']['wechat']['channel'], 'wechat')
+        self.assertNotIn('phone', record['contacts'])
+        data = reply_records.report_data(self.root)
+        self.assertEqual(data['metrics']['wechat'], 1)
+        self.assertEqual(data['metrics']['phone'], 0)
+
+    def test_explicit_phone_is_separate_from_numeric_wechat(self):
+        contacts = reply_records.extract_contacts([{
+            'role': 'candidate', 'text': '微信号是13812345678，手机号：13987654321'}])
+        self.assertEqual(contacts['wechat']['value'], '13812345678')
+        self.assertEqual(contacts['phone']['value'], '13987654321')
+
+    def test_old_phone_misclassification_is_repaired_without_losing_history(self):
+        recorder = reply_records.Recorder('账号A', self.root)
+        result = recorder.record(snapshot(messages=[{
+            'id': 'm1', 'role': 'candidate', 'kind': 'text',
+            'text': '候选人的微信号：13812345678\n复制微信号'}]))
+        path = Path(result['path'])
+        record = result['record']
+        record['contacts'] = {'phone': {
+            'value': '13812345678', 'role': 'candidate',
+            'evidence': '候选人的微信号：13812345678\n复制微信号'}}
+        path.write_text(json.dumps(record, ensure_ascii=False), encoding='utf-8')
+        repair = reply_records.repair_contacts(self.root)
+        self.assertEqual(repair['updated'], 1)
+        corrected = json.loads(path.read_text(encoding='utf-8'))
+        self.assertEqual(corrected['messages'], record['messages'])
+        self.assertEqual(corrected['first_message_time'], record['first_message_time'])
+        self.assertEqual(corrected['contacts']['wechat']['value'], '13812345678')
+        self.assertNotIn('phone', corrected['contacts'])
+        self.assertIn('微信：13812345678', path.with_suffix('.md').read_text(encoding='utf-8'))
+        self.assertEqual(reply_records.repair_contacts(self.root)['updated'], 0)
+
     def test_manual_handoff_is_marked_and_written_to_markdown(self):
         recorder = reply_records.Recorder('账号A', self.root)
         result = recorder.record(snapshot(messages=[
