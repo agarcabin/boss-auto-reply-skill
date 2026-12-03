@@ -678,8 +678,8 @@ class Store:
 
     def respond(self, request_id, version, action, text='', sources=None,
                 segments=None, handoff=None, items=None, handoffs=None,
-                topic_guided=False, wechat_guided=False):
-        if action not in ('reply', 'manual'):
+                topic_guided=False, wechat_guided=False, reason=''):
+        if action not in ('reply', 'manual', 'skip'):
             raise ValueError('action_must_be_reply_or_manual')
         if action == 'reply' and (not isinstance(text, str) or not text.strip() or len(text) > 1000):
             raise ValueError('reply_text_invalid')
@@ -725,10 +725,11 @@ class Store:
                          candidate_question(payload.get('snapshot') or {}))
                     for note in notes
                 ]
-            db.execute('UPDATE requests SET state=?,answer=?,updated=? WHERE id=?',
-                       ('ready' if action == 'reply' else 'manual',
+            state = {'reply': 'ready', 'manual': 'manual', 'skip': 'cancelled'}[action]
+            db.execute('UPDATE requests SET state=?,answer=?,updated=?,reason=? WHERE id=?',
+                       (state,
                         json.dumps(stored, ensure_ascii=False),
-                        time.time(), request_id))
+                        time.time(), reason if action == 'skip' else '', request_id))
             handoff_row = None
             if action == 'manual' or isinstance(handoff, dict):
                 info = handoff if isinstance(handoff, dict) else {}
@@ -742,7 +743,7 @@ class Store:
                 )
         if handoff_row:
             self.record_handoff(*handoff_row)
-        return {'state': 'ready' if action == 'reply' else 'manual', 'request_id': request_id}
+        return {'state': state, 'request_id': request_id}
 
     def record_handoff(self, conversation, question, reason, source, request_id=''):
         with self.db() as db:
@@ -869,20 +870,26 @@ class Store:
         return {'state': 'adopted', 'conversation_id': new_id}
 
     def completed_questions(self, conversation):
-        """Only a platform-confirmed reply settles an automatic question."""
+        """Recover confirmed replies and intentionally ignored questions."""
         with self.db() as db:
             rows = db.execute(
-                "SELECT answer FROM requests WHERE conversation=? AND state='sent' AND answer IS NOT NULL "
-                "AND EXISTS (SELECT 1 FROM receipts WHERE request=requests.id AND conversation=?) "
+                "SELECT answer,state FROM requests WHERE conversation=? AND answer IS NOT NULL AND "
+                "(state='cancelled' OR (state='sent' "
+                "AND EXISTS (SELECT 1 FROM receipts WHERE request=requests.id AND conversation=?))) "
                 "ORDER BY updated DESC LIMIT 50", (conversation, conversation))
             notes = []
             for row in rows:
                 answer = json.loads(row['answer'])
+                notes.extend(note for note in answer.get('handoffs') or []
+                             if note.get('ignored') and note.get('message_id') and note.get('question'))
+                if row['state'] != 'sent':
+                    continue
                 notes.extend(question for group in answer.get('items') or []
                              for question in group.get('answered_questions') or [])
                 if answer.get('includes_fallback'):
                     notes.extend(dict(note, fallback=True) for note in answer.get('handoffs') or []
-                                 if note.get('source') == 'knowledge_gap' and note.get('question'))
+                                 if note.get('source') == 'knowledge_gap' and note.get('question')
+                                 and not note.get('ignored'))
         return notes
 
     def recent_reply_rounds(self, conversation):

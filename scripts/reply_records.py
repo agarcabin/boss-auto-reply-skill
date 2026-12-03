@@ -539,11 +539,12 @@ def backfill_from_store(db_path, account='', root=None):
                     hints[row['conversation']] = datetime.fromtimestamp(
                         float(row['created'])).astimezone().isoformat(timespec='seconds')
             for row in db.execute(
-                    "SELECT conversation,payload,answer,updated FROM requests "
-                    "WHERE state='sent' AND answer IS NOT NULL ORDER BY updated"):
+                    "SELECT conversation,payload,answer,updated,state FROM requests "
+                    "WHERE state IN ('sent','cancelled') AND answer IS NOT NULL ORDER BY updated"):
                 cid = row['conversation']
                 at = datetime.fromtimestamp(row['updated']).astimezone().isoformat(timespec='seconds')
-                sent_at[cid] = at
+                if row['state'] == 'sent':
+                    sent_at[cid] = at
                 notes = archived_fallbacks(json.loads(row['payload']), json.loads(row['answer']))
                 archived.setdefault(cid, []).extend(dict(note, at=at) for note in notes)
         except sqlite3.Error:

@@ -47,6 +47,20 @@
   .custom-dates[hidden] { display: none; }
   .custom-dates input { border: 1px solid var(--line); border-radius: 7px; padding: 6px; max-width: 148px; }
   .date-error { color: var(--rose); font-size: 12px; }
+  [hidden] { display: none !important; }
+  button.metric { text-align: left; color: inherit; cursor: pointer; }
+  button.metric:hover { border-color: var(--teal); }
+  .gap-list { display: grid; gap: 12px; margin: 20px 0; }
+  .gap-card { background: white; border: 1px solid var(--line); border-radius: 12px; padding: 16px; }
+  .gap-head { display: flex; justify-content: space-between; align-items: flex-start; gap: 12px; }
+  .gap-head h2 { font-size: 16px; margin: 0 0 6px; white-space: pre-wrap; overflow-wrap: anywhere; }
+  .gap-head .row-chat-btn { flex-shrink: 0; }
+  .gap-meta, .gap-card label { display: block; color: var(--muted); font-size: 13px; }
+  .gap-card label { margin: 14px 0 6px; }
+  .gap-card textarea { box-sizing: border-box; width: 100%; padding: 10px; min-height: 84px;
+    resize: vertical; font: inherit; border: 1px solid var(--line); border-radius: 8px; }
+  .gap-footer { display: flex; align-items: center; gap: 12px; }
+  .bubble-wrap.question-target .bubble, .handoff-note.question-target { outline: 2px solid var(--teal); }
   .live { display: inline-flex; align-items: center; gap: 7px; padding: 7px 11px; border-radius: 999px; background: var(--teal-soft); color: var(--teal); font-size: 12px; font-weight: 700; }
   .live i { width: 7px; height: 7px; border-radius: 50%; background: var(--teal); box-shadow: 0 0 0 4px rgba(13,127,140,.12); }
   .live.stale { background: var(--rose-soft); color: var(--rose); }
@@ -158,7 +172,7 @@
 </style>
 </head>
 <body>
-<div class="shell">
+<div class="shell" id="reportPage">
   <header>
     <div>
       <div class="eyebrow">BOSS AUTO REPLY</div>
@@ -167,6 +181,7 @@
     </div>
     <div class="header-actions">
       <div class="date-ranges" role="group" aria-label="按最新回复时间筛选">
+        <button type="button" data-range="run" aria-pressed="false">本次</button>
         <button type="button" data-range="today" aria-pressed="true">今日</button>
         <button type="button" data-range="yesterday" aria-pressed="false">昨日</button>
         <button type="button" data-range="week" aria-pressed="false">本周</button>
@@ -242,6 +257,21 @@
   </section>
 </div>
 
+<main class="shell" id="gapsPage" hidden>
+  <header>
+    <div>
+      <h1>未完全回复</h1>
+      <p class="sub" id="gapSummary"></p>
+    </div>
+    <button class="btn" type="button" id="backToReport">返回报告</button>
+  </header>
+  <div class="gap-list" id="gapList"></div>
+  <div class="gap-footer">
+    <button class="btn" type="button" id="saveKnowledge" disabled>保存知识库</button>
+    <span class="sub" id="gapStatus" role="status"></span>
+  </div>
+</main>
+
 <div class="drawer-mask" id="mask"></div>
 <aside class="drawer" id="drawer" aria-hidden="true">
   <div class="drawer-head">
@@ -276,6 +306,10 @@ const state = {
   historyListSignature: '',
   drawerSignature: '',
   rangeMode: 'today',
+  drawerTarget: null,
+  gapSignature: '',
+  gapEntries: [],
+  gapDrafts: new Map(),
 };
 
 if (state.staticMode) {
@@ -330,6 +364,27 @@ function inDateRange(value, from, to) {
   return Boolean(day && (!from || day >= from) && (!to || day <= to));
 }
 
+function dateMatcher() {
+  if (state.rangeMode === 'run') {
+    const start = Date.parse(state.data?.run_started_at);
+    el('dateError').textContent = '';
+    return (at) => Date.parse(at) >= start;
+  }
+  const [from, to] = state.rangeMode === 'custom'
+    ? [el('dateFrom').value, el('dateTo').value] : rangeBounds(state.rangeMode);
+  const invalid = Boolean(from && to && from > to);
+  el('dateError').textContent = invalid ? '开始日期不能晚于结束日期' : '';
+  return (at) => !invalid && inDateRange(at, from, to);
+}
+
+function handoffNotes(record) {
+  return record.handoffs || (record.handoff ? [record.handoff] : []);
+}
+
+function scopedNotes(record, matchesDate) {
+  return handoffNotes(record).filter((note) => matchesDate(note.at || record.last_reply_time));
+}
+
 function contactOf(record, key) {
   return ((record.contacts || {})[key] || {}).value || '';
 }
@@ -346,10 +401,15 @@ function renderMetrics(metrics) {
     ['获得微信', metrics.wechat, '已识别微信号'],
     ['获得手机号', metrics.phone, '明确收到的手机或电话信息'],
     ['交换简历', metrics.resume, '已识别简历交换'],
-    ['未完全回复', metrics.needs_human, '需要人工补充知识库'],
+    ['未完全回复', metrics.needs_human, '查看待补充的问题'],
   ];
   el('metrics').replaceChildren(...cards.map(([label, value, hint]) => {
-    const box = document.createElement('div');
+    const box = document.createElement(label === '未完全回复' ? 'button' : 'div');
+    if (box.tagName === 'BUTTON') {
+      box.type = 'button';
+      box.id = 'openGaps';
+      box.addEventListener('click', openGaps);
+    }
     box.className = 'metric';
     const l = document.createElement('div');
     l.className = 'label';
@@ -382,12 +442,10 @@ function filteredRecords() {
   const phone = el('phoneFilter').value;
   const resume = el('resumeFilter').value;
   const handoff = el('handoffFilter').value;
-  const [from, to] = state.rangeMode === 'custom'
-    ? [el('dateFrom').value, el('dateTo').value] : rangeBounds(state.rangeMode);
-  const invalid = Boolean(from && to && from > to);
-  el('dateError').textContent = invalid ? '开始日期不能晚于结束日期' : '';
+  const matchesDate = dateMatcher();
   return records.filter((record) => {
-    if (invalid || !inDateRange(record.last_reply_time, from, to)) return false;
+    const hasGap = scopedNotes(record, matchesDate).length > 0;
+    if (!matchesDate(record.last_reply_time) && !hasGap) return false;
     const haystack = [
       record.candidate_name, record.job_title, record.job_id, record.account,
       contactOf(record, 'wechat'), contactOf(record, 'phone'),
@@ -399,7 +457,7 @@ function filteredRecords() {
     if (phone && contactStatus(record, 'phone') !== phone) return false;
     if (resume && contactStatus(record, 'resume') !== resume) return false;
     if (handoff) {
-      const status = record.reply_status || (record.handoff ? 'needs_human' : 'complete');
+      const status = hasGap ? 'needs_human' : 'complete';
       if (status !== handoff) return false;
     }
     return true;
@@ -417,6 +475,7 @@ function recordSignature(record) {
 
 function renderReportView() {
   const records = filteredRecords();
+  const matchesDate = dateMatcher();
   const hasContact = (record, key) => Boolean(contactOf(record, key));
   renderMetrics({
     conversations: records.length,
@@ -425,9 +484,98 @@ function renderReportView() {
     wechat: records.filter((record) => hasContact(record, 'wechat')).length,
     phone: records.filter((record) => hasContact(record, 'phone')).length,
     resume: records.filter((record) => hasContact(record, 'resume')).length,
-    needs_human: records.filter((record) => record.handoff).length,
+    needs_human: records.filter((record) => scopedNotes(record, matchesDate).length).length,
   });
   renderRows();
+  if (!el('gapsPage').hidden) renderGaps(records, matchesDate);
+}
+
+function noteKey(note) {
+  return JSON.stringify([note.message_id || '', note.question || '', note.at || '']);
+}
+
+function openGaps() {
+  el('reportPage').hidden = true;
+  el('gapsPage').hidden = false;
+  renderGaps(filteredRecords(), dateMatcher());
+  window.scrollTo(0, 0);
+  el('backToReport').focus();
+}
+
+function renderGaps(records, matchesDate) {
+  const entries = records.flatMap((record) => scopedNotes(record, matchesDate)
+    .filter((note) => (note.question || '').trim())
+    .map((note) => ({record, note, key: JSON.stringify([record.conversation_id, noteKey(note)])})));
+  state.gapEntries = entries;
+  const signature = JSON.stringify(entries.map(({key, record, note}) =>
+    [key, record.candidate_name, record.job_title, note.reason]));
+  if (signature === state.gapSignature) return;
+  state.gapSignature = signature;
+  el('gapSummary').textContent = entries.length ? `当前筛选范围内有 ${entries.length} 个问题` : '当前筛选范围内没有待补充的问题';
+  el('gapList').replaceChildren(...entries.map(({record, note, key}, index) => {
+    const card = document.createElement('article');
+    card.className = 'gap-card';
+    const head = document.createElement('div');
+    head.className = 'gap-head';
+    const context = document.createElement('div');
+    const question = document.createElement('h2');
+    question.textContent = note.question;
+    const meta = document.createElement('span');
+    meta.className = 'gap-meta';
+    meta.textContent = [record.candidate_name, record.job_title, fmtTime(note.at), note.reason]
+      .filter(Boolean).join(' · ');
+    context.append(question, meta);
+    const view = document.createElement('button');
+    view.type = 'button';
+    view.className = 'row-chat-btn';
+    view.textContent = '查看聊天记录';
+    view.addEventListener('click', () => {
+      const current = state.gapEntries.find((entry) => entry.key === key);
+      if (current) openDrawer(current.record, noteKey(current.note));
+    });
+    head.append(context, view);
+    const answer = document.createElement('textarea');
+    answer.id = `gapAnswer-${index}`;
+    answer.value = state.gapDrafts.get(key) || '';
+    const label = document.createElement('label');
+    label.htmlFor = answer.id;
+    label.textContent = '回答';
+    answer.addEventListener('input', () => {
+      state.gapDrafts.set(key, answer.value);
+      el('gapStatus').textContent = '';
+      updateKnowledgeButton();
+    });
+    card.append(head, label, answer);
+    return card;
+  }));
+  updateKnowledgeButton();
+}
+
+function updateKnowledgeButton() {
+  el('saveKnowledge').disabled = !state.gapEntries.some(({key}) => state.gapDrafts.get(key)?.trim());
+}
+
+function saveKnowledge() {
+  const qa = ['# 招聘问答'];
+  for (const {key, note, record} of state.gapEntries) {
+    const answer = state.gapDrafts.get(key)?.trim();
+    if (!answer) continue;
+    const position = [record.job_id, record.job_title].filter(Boolean).join(' · ');
+    qa.push([position, '**问题**', note.question.trim(), '**回答**', answer]
+      .filter(Boolean).join('\n\n'));
+  }
+  if (qa.length === 1) return;
+  const url = URL.createObjectURL(new Blob([qa.join('\n\n---\n\n') + '\n'], {
+    type: 'text/markdown;charset=utf-8',
+  }));
+  const link = document.createElement('a');
+  link.href = url;
+  link.download = `招聘知识库-${shanghaiDay()}.md`;
+  document.body.append(link);
+  link.click();
+  link.remove();
+  setTimeout(() => URL.revokeObjectURL(url), 1000);
+  el('gapStatus').textContent = `已发起下载，共 ${qa.length - 1} 条问答`;
 }
 
 function contactRow(label, value, className = '') {
@@ -444,14 +592,16 @@ function contactRow(label, value, className = '') {
 
 function renderRows() {
   const records = filteredRecords();
+  const matchesDate = dateMatcher();
   const total = (state.data && state.data.records || []).length;
   el('filterMeta').textContent = `已筛选 ${records.length} / 共 ${total} 个会话`;
   el('empty').style.display = records.length ? 'none' : 'block';
   el('empty').querySelector('b').textContent = total ? '没有符合筛选条件的记录' : '还没有本地聊天记录';
   const rows = el('rows');
   rows.replaceChildren(...records.map((record) => {
+    const hasGap = scopedNotes(record, matchesDate).length > 0;
     const tr = document.createElement('tr');
-    if (record.handoff) tr.classList.add('needs-human');
+    if (hasGap) tr.classList.add('needs-human');
     tr.addEventListener('click', () => openDrawer(record));
 
     const time = document.createElement('td');
@@ -463,9 +613,9 @@ function renderRows() {
 
     const person = document.createElement('td');
     person.className = 'person';
-    if (record.handoff) person.classList.add('needs-human-name');
+    if (hasGap) person.classList.add('needs-human-name');
     person.textContent = record.candidate_name || '未命名';
-    if (record.handoff) {
+    if (hasGap) {
       const badge = document.createElement('span');
       badge.className = 'handoff-badge';
       badge.textContent = '未完全回复';
@@ -584,8 +734,9 @@ function openHistoryPanel(record) {
   openDrawer(target);
 }
 
-function openDrawer(record) {
+function openDrawer(record, target = null) {
   state.selected = record.conversation_id;
+  state.drawerTarget = target;
   state.drawerSignature = recordSignature(record);
   el('drawerName').textContent = record.candidate_name || '未命名候选人';
   el('drawerJob').textContent = `${record.job_title || record.job_id || '未标注岗位'} · ${record.account || '未命名账号'}`;
@@ -626,13 +777,15 @@ function openDrawer(record) {
     });
     transcript.replaceChildren(...bubbles);
   }
-  const notes = record.handoffs || (record.handoff ? [record.handoff] : []);
+  const notes = handoffNotes(record);
   const noteAnchors = new Map();
+  const ids = new Map(messages.map((message, index) => [message.id, index]));
+  let highlighted = null;
   for (const handoff of notes) {
     const note = document.createElement('div');
     note.className = 'handoff-note';
     const title = document.createElement('h3');
-    title.textContent = '未完全回复 · 需要人工';
+    title.textContent = handoff.ignored ? '未完全回复 · 已跳过' : '未完全回复';
     note.append(title);
     for (const [label, value] of [
       ['问题', handoff.question || '未记录'],
@@ -648,13 +801,13 @@ function openDrawer(record) {
       row.append(key, content);
       note.append(row);
     }
-    const ids = messages.map((m) => m.id);
-    let index = handoff.message_id ? ids.indexOf(handoff.message_id) : -1;
+    let index = handoff.message_id ? (ids.get(handoff.message_id) ?? -1) : -1;
     if (index < 0 && handoff.question) {
       const question = handoff.question.trim();
+      const key = (text) => (text || '').replace(/[\s，,。！？!?；;]+/g, '');
       for (let i = messages.length - 1; i >= 0; i -= 1) {
         const message = messages[i];
-        if (message.role === 'candidate' && (message.text || '').trim() === question
+        if (message.role === 'candidate' && key(question) && key(message.text).includes(key(question))
             && (!handoff.at || !message.first_seen || Date.parse(message.first_seen) <= Date.parse(handoff.at))) {
           index = i;
           break;
@@ -665,10 +818,16 @@ function openDrawer(record) {
       (noteAnchors.get(index) || bubbles[index]).after(note);
       noteAnchors.set(index, note);
     } else transcript.append(note);
+    if (target === noteKey(handoff)) highlighted = index >= 0 ? bubbles[index] : note;
   }
   document.body.classList.add('drawer-open');
   el('drawer').setAttribute('aria-hidden', 'false');
-  transcript.scrollTop = transcript.scrollHeight;
+  if (highlighted) {
+    highlighted.classList.add('question-target');
+    highlighted.scrollIntoView({block: 'center'});
+  } else {
+    transcript.scrollTop = transcript.scrollHeight;
+  }
   if (!state.historyRecords.length) renderHistoryOptions();
   const historyIndex = state.historyRecords.findIndex(
     (item) => item.conversation_id === record.conversation_id,
@@ -684,6 +843,7 @@ function closeDrawer() {
   document.body.classList.remove('drawer-open');
   el('drawer').setAttribute('aria-hidden', 'true');
   state.selected = null;
+  state.drawerTarget = null;
 }
 
 function setLive(ok, text) {
@@ -708,7 +868,7 @@ function applyData(data) {
     } else {
       const selected = (data.records || []).find((r) => r.conversation_id === state.selected);
       const signature = selected ? recordSignature(selected) : '';
-      if (selected && signature !== state.drawerSignature) openDrawer(selected);
+      if (selected && signature !== state.drawerSignature) openDrawer(selected, state.drawerTarget);
       else if (!selected) openHistoryPanel();
     }
   } else {
@@ -719,7 +879,7 @@ function applyData(data) {
   if (!state.historyMode && state.selected) {
     const selected = (data.records || []).find((r) => r.conversation_id === state.selected);
     const signature = selected ? recordSignature(selected) : '';
-    if (selected && signature !== state.drawerSignature) openDrawer(selected);
+    if (selected && signature !== state.drawerSignature) openDrawer(selected, state.drawerTarget);
   }
 }
 
@@ -796,6 +956,12 @@ document.querySelector('th[data-sort="time"]').addEventListener('click', () => {
 });
 el('closeDrawer').addEventListener('click', closeDrawer);
 el('mask').addEventListener('click', closeDrawer);
+el('backToReport').addEventListener('click', () => {
+  el('gapsPage').hidden = true;
+  el('reportPage').hidden = false;
+  el('openGaps')?.focus();
+});
+el('saveKnowledge').addEventListener('click', saveKnowledge);
 document.addEventListener('keydown', (event) => { if (event.key === 'Escape') closeDrawer(); });
 
 load();

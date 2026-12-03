@@ -8,12 +8,15 @@ import json
 import os
 import shutil
 import socket
+import sqlite3
 import subprocess
 import sys
 import threading
 import time
 import urllib.request
 import webbrowser
+from contextlib import closing
+from datetime import datetime, timezone
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 
@@ -71,12 +74,25 @@ def _free_port():
         return probe.getsockname()[1]
 
 
-def build_snapshot_html(records_root):
+def report_payload(records_root, state_dir=None):
+    data = reply_records.report_data(records_root)
+    db_path = (_state(state_dir) / 'reply.sqlite3').resolve()
+    try:
+        with closing(sqlite3.connect(db_path.as_uri() + '?mode=ro', uri=True, timeout=.5)) as db:
+            row = db.execute("SELECT value FROM settings WHERE key='listener_started_at'").fetchone()
+        if row:
+            data['run_started_at'] = datetime.fromtimestamp(float(row[0]), timezone.utc).isoformat()
+    except (sqlite3.Error, ValueError, OverflowError, OSError):
+        pass
+    return data
+
+
+def build_snapshot_html(records_root, state_dir=None):
     """Return one self-contained HTML page with the report data embedded."""
     template = Path(__file__).with_name('reply_report.html').read_text(encoding='utf-8')
     if STATIC_MARKER not in template:
         raise RuntimeError('report_embed_marker_missing')
-    data = reply_records.report_data(records_root)
+    data = report_payload(records_root, state_dir)
     payload = json.dumps(data, ensure_ascii=False).replace('</', '<\\/')
     return template.replace(
         STATIC_MARKER,
@@ -88,11 +104,11 @@ def snapshot_path(records_root, date=None):
     return Path(records_root) / f'{date or time.strftime("%Y-%m-%d")}.html'
 
 
-def export_daily_snapshot(records_root, date=None):
+def export_daily_snapshot(records_root, date=None, state_dir=None):
     """Write today's offline report as <records>/YYYY-MM-DD.html."""
     root = Path(records_root)
     root.mkdir(parents=True, exist_ok=True)
-    html, data = build_snapshot_html(root)
+    html, data = build_snapshot_html(root, state_dir)
     target = snapshot_path(root, date)
     temp = target.with_name(target.name + '.tmp')
     temp.write_text(html, encoding='utf-8')
@@ -105,20 +121,21 @@ def export_daily_snapshot(records_root, date=None):
     }
 
 
-def _maybe_export_snapshot(records_root, force=False):
+def _maybe_export_snapshot(records_root, state_dir, force=False):
     global _last_snapshot_export
     now = time.monotonic()
     if not force and now - _last_snapshot_export < SNAPSHOT_INTERVAL:
         return None
     _last_snapshot_export = now
     try:
-        return export_daily_snapshot(records_root)
+        return export_daily_snapshot(records_root, state_dir=state_dir)
     except (OSError, ValueError):
         return None
 
 
 class ReportHandler(BaseHTTPRequestHandler):
     records_root = None
+    state_dir = None
 
     def _send(self, status, body, content_type):
         self.send_response(status)
@@ -136,10 +153,10 @@ class ReportHandler(BaseHTTPRequestHandler):
             return
         if path == '/api/data':
             body = json.dumps(
-                reply_records.report_data(self.records_root),
+                report_payload(self.records_root, self.state_dir),
                 ensure_ascii=False,
             ).encode('utf-8')
-            _maybe_export_snapshot(self.records_root)
+            _maybe_export_snapshot(self.records_root, self.state_dir)
             self._send(200, body, 'application/json; charset=utf-8')
             return
         if path == '/health':
@@ -154,12 +171,13 @@ class ReportHandler(BaseHTTPRequestHandler):
 
 def serve(port, state_dir, records_root=None):
     ReportHandler.records_root = records_root
-    _maybe_export_snapshot(records_root, force=True)
+    ReportHandler.state_dir = state_dir
+    _maybe_export_snapshot(records_root, state_dir, force=True)
     stop_exports = threading.Event()
 
     def export_loop():
         while not stop_exports.wait(SNAPSHOT_INTERVAL):
-            _maybe_export_snapshot(records_root, force=True)
+            _maybe_export_snapshot(records_root, state_dir, force=True)
 
     threading.Thread(target=export_loop, daemon=True).start()
     server = ThreadingHTTPServer(('127.0.0.1', int(port)), ReportHandler)

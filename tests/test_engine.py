@@ -107,6 +107,17 @@ class EngineTests(unittest.TestCase):
         again.ingest(s, ['项目A'])
         self.assertEqual([x['request_id'] for x in again.pending()], [r['request_id']])
 
+    def test_ignored_knowledge_gap_does_not_lock_the_conversation(self):
+        s, r = self.event()
+        note = {'question': '工作地点呢', 'message_id': 'm2', 'source': 'knowledge_gap', 'ignored': True}
+        result = self.store.respond(r['request_id'], r['version'], 'skip', handoff=note,
+                                    reason='fallback_exhausted')
+        self.assertEqual(result['state'], 'cancelled')
+        self.assertEqual(self.store.pending(), [])
+        self.assertEqual(self.store.completed_questions('c1'), [note])
+        s['messages'].append({'id': 'm3', 'role': 'candidate', 'text': '还有宿舍吗', 'kind': 'text'})
+        self.assertEqual(self.store.ingest(s, ['项目A'])['state'], 'pending')
+
     def test_disabled_job_cancels_queued_requests(self):
         _, request = self.event()
         removed = self.store.prune_jobs(['项目B'])

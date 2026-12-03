@@ -10,6 +10,17 @@ from reply_overlay import BUTTON_ACTIVE_BG, BUTTON_BG, ReplyOverlay
 
 
 class OverlaySettingsTests(unittest.TestCase):
+    def test_close_report_prompt_is_topmost_and_requests_foreground(self):
+        overlay = ReplyOverlay.__new__(ReplyOverlay)
+        with patch('reply_overlay.ctypes.WinDLL') as win_dll, \
+                patch('reply_overlay.os.startfile') as startfile:
+            message_box = win_dll.return_value.MessageBoxW
+            message_box.return_value = 7  # No
+            overlay.confirm_report_after_stop()
+        flags = message_box.call_args.args[3]
+        self.assertEqual(flags & 0x00050000, 0x00050000)
+        startfile.assert_not_called()
+
     def test_second_button_opens_settings(self):
         with tempfile.TemporaryDirectory() as temporary:
             with patch('reply_overlay.NativeRoot') as root_type, \

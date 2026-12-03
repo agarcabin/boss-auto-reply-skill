@@ -6,6 +6,7 @@ __pycache__/
 .ruff_cache/
 runtime/
 dist/
+references/cloud-client.json
 *.log
 *.sqlite3
 *.sqlite3-*

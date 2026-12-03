@@ -39,6 +39,10 @@ DISPLAY_BUTTON_COLORS = {
     'yellow': ('#B98212', '#D29B20'),
     'gray': ('#26333E', '#30404F'),
 }
+MB_YESNO = 0x00000004
+MB_ICONQUESTION = 0x00000020
+MB_SETFOREGROUND = 0x00010000
+MB_TOPMOST = 0x00040000
 
 
 def _rounded_rectangle(canvas, x1, y1, x2, y2, radius, **kwargs):
@@ -393,7 +397,7 @@ class ReplyOverlay:
             user32.MessageBoxW.restype = ctypes.c_int
             choice = user32.MessageBoxW(
                 0, '程序已正常关闭，是否打开本日报告？', 'BOSS 自动回复',
-                0x00000004 | 0x00000020 | 0x00040000)
+                MB_YESNO | MB_ICONQUESTION | MB_TOPMOST | MB_SETFOREGROUND)
             if choice != 6:
                 return
             import reply_report

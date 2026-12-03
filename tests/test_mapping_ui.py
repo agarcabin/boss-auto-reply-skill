@@ -7,7 +7,7 @@ from unittest.mock import MagicMock, Mock
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / 'scripts'))
 from mapping_window import AUTO_START_SECONDS, MappingWindow, visible_row_count
-from company_match import choose_cloud_position, match_cloud_company
+from company_match import choose_cloud_position, greeting_positions, match_cloud_company, position_choices
 from preferences import Preferences
 
 
@@ -57,6 +57,7 @@ class MappingLayoutTests(unittest.TestCase):
     def test_company_change_clears_previous_position_for_multiple_choices(self):
         window = MappingWindow.__new__(MappingWindow)
         window.cloud_catalog = {'企业': ['长白班', '两班倒']}
+        window.greeting_catalog = {}
         window.persist_row = Mock()
         row = {'boss': {'title': '白班普工'}, 'cloud': Mock(),
                'position': Mock(), 'position_box': MagicMock()}
@@ -73,6 +74,7 @@ class MappingLayoutTests(unittest.TestCase):
                 window.preferences = Mock()
                 window.preferences.company_aliases.return_value = {}
                 window.cloud_catalog = {'企业': ['长白班', '两班倒']}
+                window.greeting_catalog = {}
                 window.projects = ['企业']
                 window.boss_jobs = {}
                 window.update_ready = Mock()
@@ -88,6 +90,25 @@ class MappingLayoutTests(unittest.TestCase):
                 window.cloud_loaded()
                 row['position'].set.assert_called_once_with(expected)
                 window.preferences.update.assert_not_called()
+
+    def test_greeting_reference_restores_selection_but_keeps_reply_target(self):
+        window = MappingWindow.__new__(MappingWindow)
+        window.cloud_catalog = {'05 吉利桐乡': ['综合岗位']}
+        window.greeting_catalog = {'05 桐乡星驱科技': ['装配工']}
+        row = {'boss': {'title': '普工'}, 'cloud': Mock(), 'position': Mock(), 'position_box': MagicMock()}
+        row['cloud'].get.return_value = '05 吉利桐乡'
+        label = '装配工（综合岗位资料）'
+        row['position'].get.return_value = label
+        window.change_company(row, preferred='综合岗位', preferred_greeting='装配工', persist=False)
+        row['position'].set.assert_called_once_with(label)
+        self.assertIn(label, row['position_box'].__setitem__.call_args.args[1])
+        self.assertEqual(window.selected_position(row), ('综合岗位', '装配工'))
+
+    def test_greeting_job_does_not_use_an_unrelated_specific_reply_position(self):
+        refs = {'01 镇海达尔': ['仓库保管员', '装配工（普工）']}
+        self.assertEqual(greeting_positions('01 镇海达尔', refs), refs['01 镇海达尔'])
+        self.assertEqual(position_choices('01 镇海达尔', ['检验员'], refs),
+                         {'检验员': ('检验员', '')})
 
 
 if __name__ == '__main__':

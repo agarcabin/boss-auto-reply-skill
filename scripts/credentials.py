@@ -47,6 +47,13 @@ def save_key(path, token):
 def load_key(cfg):
     if os.environ.get('BOSS_KB_API_KEY'):
         return os.environ['BOSS_KB_API_KEY'].strip()
+    bundled = Path(__file__).resolve().parents[1] / 'references/cloud-client.json'
+    if bundled.is_file():
+        record = json.loads(bundled.read_text(encoding='utf-8-sig'))
+        token = record.get('token') if record.get('client') == 'boss-auto-reply' else None
+        if not isinstance(token, str) or not token.startswith('rag_') or len(token) < 24:
+            raise ValueError('invalid_bundled_cloud_api_key')
+        return token
     location = cfg.get('cloud_api_key_file')
     if not location:
         return ''

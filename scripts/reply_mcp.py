@@ -103,11 +103,19 @@ def generate(store, request_id):
                    wechat_already_requested=bool(store.exchange_counts(conversation).get('wechat')),
                    completed_questions=store.completed_questions(conversation))
     answer = reply.Cloud(reply.config()).generate(request)
-    if answer['action'] == 'skip':
+    if answer['action'] == 'skip' and not answer.get('handoff'):
         result = store.discard_request(request_id, answer.get('reason') or 'duplicate_reply',
                                        version=rows[0]['version'])
     else:
         result = store.respond(request_id, rows[0]['version'], **answer)
+        if answer.get('handoffs'):
+            from reply_records import Recorder
+
+            cfg = reply.config()
+            handoff = store.latest_handoff(conversation)
+            notes = [dict(note, at=handoff['at']) for note in answer['handoffs']]
+            Recorder(cfg.get('account', ''), cfg.get('reply_records_root')).record(
+                request['snapshot'], handoffs=notes)
     return {**result, 'origin': 'cloud_api', 'identity': 'hr-sim',
             'text': answer.get('text', ''), 'sources': answer.get('sources', []), 'sent': False}
 
@@ -265,7 +273,7 @@ def serve():
         params = message.get('params') or {}
         if method == 'initialize':
             result = {'protocolVersion': '2024-11-05', 'capabilities': {'tools': {}},
-                      'serverInfo': {'name': 'boss-auto-reply', 'version': '0.0.7'}}
+                      'serverInfo': {'name': 'boss-auto-reply', 'version': '0.0.8'}}
         elif method == 'ping':
             result = {}
         elif method == 'tools/list':

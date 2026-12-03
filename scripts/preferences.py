@@ -59,7 +59,7 @@ class Preferences:
         self._save(self.data)
 
     def update(self, account, boss, cloud_company='', cloud_position='', enabled=False,
-               confirmed=False, boss_company='', auto_filled=False):
+               confirmed=False, boss_company='', auto_filled=False, greeting_position=''):
         records = self._records(account).setdefault('records', [])
         records[:] = [record for record in records if record.get('boss_key') != boss['key']]
         records.append({
@@ -68,6 +68,7 @@ class Preferences:
             'boss_company': str(boss_company or '').strip(),
             'cloud_company': cloud_company,
             'cloud_position': cloud_position,
+            'greeting_position': greeting_position,
             'enabled': bool(enabled),
             'confirmed': bool(confirmed),
             'auto_filled': bool(auto_filled),

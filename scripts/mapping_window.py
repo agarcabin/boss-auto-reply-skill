@@ -8,7 +8,7 @@ import tkinter as tk
 from tkinter import messagebox, ttk
 
 from cloud import Cloud, FALLBACK_REPLY_LIMIT, REPLY_STYLES, configured_fallback_replies
-from company_match import choose_cloud_position, match_cloud_company
+from company_match import choose_cloud_position, greeting_positions, match_cloud_company, position_choices
 from daily import fingerprint, normalize_inventory, today, validate_mapping
 from preferences import DEFAULT_ROOT, Preferences
 import reply
@@ -53,6 +53,8 @@ class MappingWindow:
         self.config_root = Path(self.cfg.get('job_config_root') or DEFAULT_ROOT).expanduser()
         self.preferences = Preferences(self.config_root)
         self.cloud_catalog = {}
+        self.greeting_catalog = {}
+        self.greeting_catalog_unavailable = False
         self.projects = []
         self.boss_jobs = {}
         self.company_scan_error = ''
@@ -272,8 +274,7 @@ class MappingWindow:
         enabled = tk.BooleanVar(value=False)
         cloud = tk.StringVar()
         position = tk.StringVar()
-        check = tk.Checkbutton(self.body, variable=enabled, bg=background, activebackground=background,
-                               command=lambda: self.persist_row(self.rows[-1]))
+        check = tk.Checkbutton(self.body, variable=enabled, bg=background, activebackground=background)
         check.grid(row=grid_row, column=0, padx=(16, 8), pady=16, sticky='w')
         if boss['status'] != 'active':
             check.configure(state='disabled')
@@ -296,14 +297,19 @@ class MappingWindow:
         company_box = ttk.Combobox(self.body, textvariable=cloud, state='disabled',
                                    style='Mapping.TCombobox')
         company_box.grid(row=grid_row, column=2, sticky='ew', padx=8, pady=16)
-        position_box = ttk.Combobox(self.body, textvariable=position, state='disabled',
+        position_wrap = tk.Frame(self.body, bg=background)
+        position_wrap.grid(row=grid_row, column=3, sticky='ew', padx=(8, 16), pady=10)
+        position_box = ttk.Combobox(position_wrap, textvariable=position, state='disabled',
                                     style='Mapping.TCombobox')
-        position_box.grid(row=grid_row, column=3, sticky='ew', padx=(8, 16), pady=16)
+        position_box.pack(fill='x')
+        position_hint = tk.Label(position_wrap, bg=background, fg=MUTED, justify='left',
+                                 wraplength=290, font=('Microsoft YaHei UI', 8))
         tk.Frame(self.body, bg=BORDER, height=1).grid(
             row=grid_row + 1, column=0, columnspan=4, sticky='ew')
         record = {'boss': boss, 'enabled': enabled, 'cloud': cloud, 'position': position,
                   'check': check, 'company_box': company_box, 'position_box': position_box,
-                  'company_label': company_label}
+                  'company_label': company_label, 'position_hint': position_hint}
+        check.configure(command=lambda row=record: self.persist_row(row))
         company_box.bind('<<ComboboxSelected>>', lambda event, row=record: self.change_company(row))
         position_box.bind('<<ComboboxSelected>>', lambda event, row=record: self.persist_row(row))
         self.rows.append(record)
@@ -319,6 +325,10 @@ class MappingWindow:
             }
             self.projects = sorted(self.cloud_catalog)
             self.cloud_ready = cloud.capabilities().get('stateless_hr_reply') == 1
+            try:
+                self.greeting_catalog = cloud.greeting_catalog()
+            except (OSError, ValueError):
+                self.greeting_catalog_unavailable = True
             try:
                 from native_uia import Bridge
                 result = Bridge(self.cfg).job_companies()
@@ -351,7 +361,8 @@ class MappingWindow:
                 row['auto_filled'] = bool(saved.get('auto_filled'))
                 self.change_company(
                     row, preferred=('' if row['auto_filled']
-                                    else saved.get('cloud_position', '')), persist=False)
+                                    else saved.get('cloud_position', '')),
+                    preferred_greeting=saved.get('greeting_position', ''), persist=False)
                 row['enabled'].set(bool(saved.get('enabled')))
                 continue
             boss_company = (card or {}).get('company', '')
@@ -385,39 +396,61 @@ class MappingWindow:
             return {}
         return {'cloud_company': matches[0].get('cloud_project'),
                 'cloud_position': matches[0].get('cloud_position'),
+                'greeting_position': matches[0].get('greeting_position', ''),
                 'enabled': matches[0].get('enabled', False)}
 
-    def change_company(self, row, preferred='', persist=True):
+    def change_company(self, row, preferred='', persist=True, preferred_greeting=''):
         company = row['cloud'].get()
         positions = self.cloud_catalog.get(company, [])
-        row['position_box']['values'] = positions
+        options = position_choices(company, positions, self.greeting_catalog)
+        row['position_options'] = options
+        row['position_box']['values'] = tuple(options)
         row['position_box'].configure(state='readonly' if positions else 'disabled')
+        if hint := row.get('position_hint'):
+            selectable = {greeting for _, greeting in options.values()}
+            names = [name for name in greeting_positions(company, self.greeting_catalog)
+                     if name not in selectable]
+            if names:
+                hint.configure(text='招呼配置参考（回复库未对应）：' + '、'.join(names))
+                hint.pack(anchor='w', pady=(3, 0))
+            else:
+                hint.pack_forget()
         selected = (preferred if preferred in positions
                     else choose_cloud_position(row['boss']['title'], positions))
-        row['position'].set(selected)
+        restored = next((label for label, (target, greeting) in options.items()
+                         if preferred_greeting and target == preferred and greeting == preferred_greeting), '')
+        row['position'].set(restored or selected)
         if persist:
             self.persist_row(row)
 
     def persist_row(self, row, auto_filled=False):
         row['auto_filled'] = auto_filled
         card = self.boss_jobs.get(row['boss']['title'], {})
+        target, greeting = self.selected_position(row)
         self.preferences.update(
             self.inventory['account'], row['boss'],
-            cloud_company=row['cloud'].get(), cloud_position=row['position'].get(),
+            cloud_company=row['cloud'].get(), cloud_position=target, greeting_position=greeting,
             enabled=row['enabled'].get(), confirmed=False,
             boss_company=card.get('company', ''), auto_filled=auto_filled)
         self.update_ready()
+
+    def selected_position(self, row):
+        return row.get('position_options', {}).get(row['position'].get(), ('', ''))
 
     def update_ready(self):
         if not self.cloud_ready:
             self.save_button.configure(state='disabled')
             return
         valid = any(row['enabled'].get() and row['cloud'].get() in self.cloud_catalog
-                    and row['position'].get() in self.cloud_catalog[row['cloud'].get()]
+                    and self.selected_position(row)[0] in self.cloud_catalog[row['cloud'].get()]
                     for row in self.rows)
         self.save_button.configure(state='normal' if valid else 'disabled')
         if valid:
             summary = f'云端知识库已连接，共 {len(self.projects)} 家企业。'
+            if self.greeting_catalog_unavailable:
+                summary += '招呼配置岗位暂不可用。'
+            elif self.greeting_catalog:
+                summary += '岗位下拉框已加入招呼配置的可用参考项。'
             if self.auto_matched:
                 summary += f'已自动匹配 {self.auto_matched} 个未选择岗位。'
             if self.company_scan_error:
@@ -440,7 +473,8 @@ class MappingWindow:
                 'boss_key': row['boss']['key'],
                 'enabled': row['enabled'].get(),
                 'cloud_project': row['cloud'].get(),
-                'cloud_position': row['position'].get(),
+                'cloud_position': self.selected_position(row)[0],
+                'greeting_position': self.selected_position(row)[1],
             } for row in self.rows]
             mapping = validate_mapping(self.inventory, self.cloud_catalog, choices, self.config_root)
             mapping['config_root'] = str(self.config_root)
@@ -459,12 +493,13 @@ class MappingWindow:
             reply.save(self.state / 'last-mapping.json', mapping)
             for row in self.rows:
                 card = self.boss_jobs.get(row['boss']['title'], {})
+                target, greeting = self.selected_position(row)
                 self.preferences.set_company_alias(
                     self.inventory['account'], card.get('company', ''),
                     row['cloud'].get())
                 self.preferences.update(
                     self.inventory['account'], row['boss'],
-                    cloud_company=row['cloud'].get(), cloud_position=row['position'].get(),
+                    cloud_company=row['cloud'].get(), cloud_position=target, greeting_position=greeting,
                     enabled=row['enabled'].get(), confirmed=True,
                     boss_company=card.get('company', ''),
                     auto_filled=row.get('auto_filled', False))
@@ -528,7 +563,7 @@ class MappingWindow:
         remaining = max(0, int(self.auto_start_deadline - time.monotonic() + .999))
         valid = self.cloud_ready and any(
             row['enabled'].get() and row['cloud'].get() in self.cloud_catalog
-            and row['position'].get() in self.cloud_catalog[row['cloud'].get()]
+            and self.selected_position(row)[0] in self.cloud_catalog[row['cloud'].get()]
             for row in self.rows)
         if valid:
             if remaining:

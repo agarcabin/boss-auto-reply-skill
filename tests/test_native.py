@@ -7,12 +7,36 @@ from pathlib import Path
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / 'scripts'))
 from native_uia import (Bridge, classify_message, is_platform_notice_text,
                         is_closed_conversation_text, contact_card_kind,
+                        is_recall_notice_text,
                         normalized_editor_text, parse_contact_texts, parse_job_card_texts,
                         recover_inventory_title)
 from reply_overlay import BUTTON_WIDTH, button_geometry
 
 
 class NativeParserTests(unittest.TestCase):
+    def test_recall_notice_text(self):
+        for text in ('你撤回了一条消息', '王琪撤回了一条消息',
+                     '对方撤回了一条消息', '撤回了一条消息'):
+            self.assertTrue(is_recall_notice_text(text), text)
+        self.assertFalse(is_recall_notice_text('撤回消息怎么设置'))
+        self.assertFalse(is_recall_notice_text('你好'))
+
+    def test_sticker_message_ignores_emoji_but_not_files(self):
+        b = Bridge.__new__(Bridge)
+        b.cfg = {'profile': {'message_text_class': 'text'}}
+        message = object()
+        b.all = lambda node: [SimpleNamespace(CurrentClassName='emotion-item')]
+        b.text_values = lambda *args, **kwargs: []
+        self.assertTrue(b.is_sticker_message(message))
+        b.all = lambda node: [SimpleNamespace(CurrentClassName='file-card')]
+        self.assertFalse(b.is_sticker_message(message))
+        b.all = lambda node: []
+        self.assertTrue(b.is_sticker_message(message))
+        b.text_values = lambda *args, **kwargs: ['😀']
+        self.assertTrue(b.is_sticker_message(message))
+        b.text_values = lambda *args, **kwargs: ['简历.pdf']
+        self.assertFalse(b.is_sticker_message(message))
+
     def test_contact_card_kind(self):
         self.assertEqual(contact_card_kind(
             '15867886420\n史佳玲的手机号： 15867886420\n复制手机号', 'recruiter'), 'phone')

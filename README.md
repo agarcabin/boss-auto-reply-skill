@@ -1,6 +1,6 @@
 # BOSS 独立挂机回复
 
-当前版本：`0.0.7`
+当前版本：`0.0.8`
 
 本技能在 Windows 上独立监听 BOSS 候选人消息，按岗位映射调用云端知识库生成回复，并通过原生 UIA/MSAA 桥完成输入、发送和回列表。它不启动自动招呼。
 
@@ -52,7 +52,7 @@ python scripts\reply.py doctor
 python scripts\reply.py cloud-check
 ```
 
-配置、API Key 封装、SQLite 队列和日志保存在 `%USERPROFILE%\.codex\state\boss-auto-reply`，不会提交到仓库。
+发布 ZIP 附带用于公开岗位资料和 HR 回复的 Skill 专用查询凭据。设置页另外读取招呼配置中心发布的岗位名称，对应企业只有通用回复资料时，岗位选项标记“综合岗位资料”。本机配置、SQLite 队列和日志保存在 `%USERPROFILE%\.codex\state\boss-auto-reply`。
 
 ## 测试
 

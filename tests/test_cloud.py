@@ -5,13 +5,17 @@ from pathlib import Path
 from unittest.mock import Mock, patch
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / 'scripts'))
-from cloud import (Cloud, decompose_question, finalize_reply, first_greeting,
-                   lead_reply_with_direct_answer, similar_reply)
+from cloud import (Cloud, DEFAULT_FALLBACK_REPLIES, decompose_question,
+                   finalize_reply, first_greeting, lead_reply_with_direct_answer,
+                   similar_reply, _fallback_variants)
 
 
 class CloudTests(unittest.TestCase):
     def setUp(self):
         self.client = Cloud({'cloud_username': '小八', 'allowed_jobs': ['项目A']})
+        selector = patch('cloud.FALLBACK_SELECTOR', lambda options: options[0])
+        selector.start()
+        self.addCleanup(selector.stop)
         self.request = {'snapshot': {'job_id': '项目A', 'job_title': '岗位1', 'messages': [
             {'id': '1', 'role': 'recruiter', 'text': '你好'},
             {'id': '2', 'role': 'candidate', 'text': '工资呢'}]}}
@@ -163,13 +167,14 @@ class CloudTests(unittest.TestCase):
                   ], 'handoffs': [{'question': '福利'}]}
         request = {'snapshot': {
             'job_id': '05 吉利桐乡', 'job_title': '普工操作/五险一金/包吃住',
+            'work_location': '浙江省嘉兴市桐乡市',
             'knowledge_position': '综合岗位',
             'messages': [
                 {'role': 'candidate', 'text': '工作内容是什么？班次咋排？福利呢？'},
             ]}, 'recent_reply_rounds': [{'includes_fallback': False}, {'includes_fallback': True}]}
         guided = guide_after_fallback(request, answer)
         self.assertEqual(guided['segments'][0], '班次是白班')
-        self.assertEqual(guided['segments'][-1], '您能接受工作地点在吉利桐乡吗')
+        self.assertEqual(guided['segments'][-1], '您能接受在桐乡市上班吗')
         self.assertEqual(guided['items'][-1]['segments'][-1], guided['segments'][-1])
         self.assertEqual(guided['handoffs'], answer['handoffs'])
         self.assertTrue(guided['topic_guided'])
@@ -265,6 +270,37 @@ class CloudTests(unittest.TestCase):
                 patch.object(self.client, 'request', return_value=result):
             with self.assertRaisesRegex(ValueError, 'cloud_turn_answer_missing_job_evidence'):
                 self.client.generate({'snapshot': snapshot})
+
+    def test_identity_is_local_and_meal_count_remains_separate_from_price(self):
+        snapshot = dict(self.request['snapshot'], knowledge_position='岗位A')
+        snapshot['messages'][-1] = {
+            'id': 'meal', 'role': 'candidate', 'text': '你是人机？厂里提供免费工作餐吗？一天吃几顿？'}
+        source = {'library': 'jobs', 'company': '项目A', 'positions': ['岗位A'],
+                  'visibility': 'public', 'text': '福利食堂5元/餐，两荤一素'}
+        free = {'message_index': 0, 'question': '厂里提供免费工作餐吗', 'status': 'answer',
+                'styles': [{'style': '自然亲切', 'replies': ['不是免费的，5元一餐，自己刷就行'],
+                            'evidence_ids': [1]}]}
+        result = {
+            'ok': True, 'mode': 'hr', 'context_scope': 'request', 'conversation_saved': False,
+            'scope': {'company': '项目A', 'position': '岗位A'}, 'turn_items_version': 1,
+            'sources': [source], 'items': [
+                free, dict(free, status='needs_verification', styles=[]),
+                {'message_index': 1, 'question': '一天吃几顿', 'status': 'needs_verification'},
+            ],
+        }
+        with patch.object(self.client, 'capabilities',
+                          return_value={'external_api': True, 'hr_turn_items': 1}), \
+                patch.object(self.client, 'request', return_value=result) as call:
+            output = self.client.generate({'snapshot': snapshot})
+        self.assertEqual(call.call_args.args[1]['turn_messages'], ['厂里提供免费工作餐吗', '一天吃几顿'])
+        self.assertEqual(output['segments'][0], '我是这边的招聘助理，可以帮您核对岗位信息')
+        self.assertEqual([note['question'] for note in output['handoffs']], ['一天吃几顿'])
+
+    def test_identity_output_guard_preserves_other_job_answers(self):
+        from cloud import RECRUITING_ASSISTANT, safe_reply_segments
+
+        self.assertEqual(safe_reply_segments(['是招聘助手，不是真人', '工作内容是操作机器人']),
+                         [RECRUITING_ASSISTANT, '工作内容是操作机器人'])
 
     def test_compound_topic_message_is_split_into_separate_questions(self):
         self.assertEqual(
@@ -622,7 +658,7 @@ class CloudTests(unittest.TestCase):
             self.assertIn('经理确认', output['text'])
             self.assertIn('联系方式', output['text'])
 
-    def test_confirmation_does_not_reask_after_contact_was_mentioned(self):
+    def test_confirmation_may_invite_contact_after_prior_invitation(self):
         self.request['snapshot']['messages'].insert(
             1, {'id': '3', 'role': 'recruiter', 'text': '方便加个微信吗'})
         result = self.result()
@@ -630,9 +666,92 @@ class CloudTests(unittest.TestCase):
         with patch.object(self.client, 'capabilities', return_value={'stateless_hr_reply': 1}), patch.object(self.client, 'request', return_value=result):
             output = self.client.generate(self.request)
             self.assertEqual(output['action'], 'reply')
-            self.assertNotIn('留个联系方式', output['text'])
+            self.assertIn('留个联系方式', output['text'])
 
-    def test_configured_fallback_uses_next_unused_line_and_avoids_contact_request(self):
+    def test_unused_configured_wechat_line_can_be_used_after_contact_is_received(self):
+        template = '先让我核对一下，方便的话加个微信'
+        self.client.cfg['fallback_replies'] = [template]
+        dialogue = [
+            {'id': 'wechat', 'role': 'candidate', 'text': '我的微信号：wx123456'},
+            {'id': 'q', 'role': 'candidate', 'text': '工资呢'},
+        ]
+        self.assertEqual(self.client.verification_reply({}, dialogue, '工资呢')['text'], template)
+
+    def test_configured_wechat_fallback_is_used_before_any_contact_request(self):
+        template = '这块我先确认一下，方便的话加个微信，确认好我在微信上回您'
+        self.client.cfg['fallback_replies'] = [template]
+        result = self.result()
+        result['needs_verification'] = True
+        with patch.object(self.client, 'capabilities',
+                          return_value={'stateless_hr_reply': 1}), \
+                patch.object(self.client, 'request', return_value=result):
+            output = self.client.generate(self.request)
+        self.assertEqual(output['text'], template)
+        self.assertNotIn('留个联系方式', output['text'])
+
+    def test_unused_wechat_fallback_allowed_after_prior_invitation(self):
+        self.client.cfg['fallback_replies'] = [
+            '这块我先确认一下，方便的话加个微信，确认好我在微信上回您']
+        self.request['snapshot']['messages'].insert(
+            1, {'id': '3', 'role': 'recruiter', 'text': '方便加个微信吗'})
+        result = self.result()
+        result['needs_verification'] = True
+        with patch.object(self.client, 'capabilities',
+                          return_value={'stateless_hr_reply': 1}), \
+                patch.object(self.client, 'request', return_value=result):
+            output = self.client.generate(self.request)
+        self.assertEqual(output['text'], self.client.cfg['fallback_replies'][0])
+
+    def test_configured_wechat_fallback_remains_eligible_after_platform_chat_message(self):
+        self.client.cfg['fallback_replies'] = [
+            '这块我先确认一下，方便的话加个微信，确认好我在微信上回您']
+        self.request['snapshot']['messages'] = [
+            {'id': '1', 'role': 'recruiter', 'text': '你好'},
+            {'id': '4', 'role': 'candidate', 'text': '就在平台聊吧'},
+        ]
+        result = self.result()
+        result['needs_verification'] = True
+        with patch.object(self.client, 'capabilities',
+                          return_value={'stateless_hr_reply': 1}), \
+                patch.object(self.client, 'request', return_value=result):
+            output = self.client.generate(self.request)
+        self.assertEqual(output['text'], self.client.cfg['fallback_replies'][0])
+
+    def test_fallback_selector_can_choose_a_non_first_unused_line(self):
+        self.client.cfg['fallback_replies'] = ['话术一', '话术二', '话术三']
+        result = self.result()
+        result['needs_verification'] = True
+        with patch('cloud.FALLBACK_SELECTOR', lambda options: options[-1]), \
+                patch.object(self.client, 'capabilities',
+                             return_value={'stateless_hr_reply': 1}), \
+                patch.object(self.client, 'request', return_value=result):
+            output = self.client.generate(self.request)
+        self.assertTrue(output['text'].startswith('话术三'))
+
+    def test_fallback_never_repeats_a_line_from_full_conversation_history(self):
+        self.client.cfg['fallback_replies'] = ['话术一', '话术二', '话术三']
+        dialogue = [{'id': 'old', 'role': 'recruiter', 'text': '话术一'}]
+        dialogue.extend({'id': 'f' + str(index), 'role': 'recruiter',
+                         'text': '历史回复' + str(index)} for index in range(13))
+        dialogue.append({'id': 'question', 'role': 'candidate', 'text': '工资呢'})
+        output = self.client.verification_reply(
+            {'snapshot': {'messages': dialogue}}, dialogue, '工资呢')
+        self.assertTrue(output['text'].startswith('话术二'))
+
+    def test_exhausted_fallbacks_do_not_repeat_a_sentence(self):
+        self.client.cfg['fallback_replies'] = ['话术一']
+        used = ['话术一', *DEFAULT_FALLBACK_REPLIES, *_fallback_variants()]
+        dialogue = [{'id': 'used' + str(index), 'role': 'recruiter', 'text': text}
+                    for index, text in enumerate(used)]
+        dialogue.append({'id': 'question', 'role': 'candidate', 'text': '工资呢'})
+        output = self.client.verification_reply(
+            {'snapshot': {'messages': dialogue}}, dialogue, '工资呢')
+        self.assertEqual(output['action'], 'skip')
+        self.assertEqual(output['reason'], 'fallback_exhausted')
+        self.assertTrue(output['handoff']['ignored'])
+        self.assertEqual(output['handoff']['source'], 'knowledge_gap')
+
+    def test_configured_fallback_uses_next_unused_line(self):
         result = self.result()
         result['styles'][0]['evidence_ids'] = []
         self.client.cfg['fallback_replies'] = [
@@ -642,10 +761,12 @@ class CloudTests(unittest.TestCase):
         ]
         self.request['snapshot']['messages'].insert(
             1, {'id': '3', 'role': 'recruiter', 'text': '我先找经理确认，方便的话留个联系方式'})
+        self.request['snapshot']['messages'].insert(
+            1, {'id': '4', 'role': 'recruiter', 'text': '我向经理确认一下，方便留个微信吗'})
         with patch.object(self.client, 'capabilities', return_value={'stateless_hr_reply': 1}), \
                 patch.object(self.client, 'request', return_value=result):
             output = self.client.generate(self.request)
-        self.assertEqual(output['segments'], ['我和经理核实好再来回复您'])
+        self.assertEqual(output['segments'], ['我和经理核实好再来回复您，方便的话留个联系方式'])
         self.assertEqual(output['handoff']['source'], 'knowledge_gap')
 
     def test_multiple_unverified_questions_share_one_fallback(self):

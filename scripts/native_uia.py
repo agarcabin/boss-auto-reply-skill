@@ -238,6 +238,15 @@ def is_closed_conversation_text(text):
         str(text or '').strip()))
 
 
+_RECALL_NOTICE = re.compile(
+    r'^(?:你|您|对方|候选人|[\u4e00-\u9fffA-Za-z·]{1,12})?'
+    r'撤回(?:了)?(?:一条)?(?:消息|语音|图片|视频|文件|表情)[。！!]?$')
+
+
+def is_recall_notice_text(text):
+    return bool(_RECALL_NOTICE.fullmatch(str(text or '').strip()))
+
+
 def contact_card_kind(text, role=''):
     """Return phone/wechat/resume for a BOSS contact-exchange card."""
     text = str(text or '').strip()
@@ -1319,6 +1328,30 @@ class Bridge:
             return ''
         return '\n'.join(self.text_values(boxes[0], excluded=_MESSAGE_METADATA)).strip()
 
+    def is_sticker_message(self, message):
+        """True for an emoji/sticker bubble; file-like attachments stay human."""
+        tokens = set()
+        try:
+            for node in self.all(message)[:80]:
+                tokens.update((node.CurrentClassName or '').lower().split())
+        except Exception:
+            pass
+        sticker_markers = ('emotion', 'sticker', 'emoji', 'face', 'smiley', 'expression')
+        file_markers = ('file', 'resume', 'attachment', 'download', 'voice')
+        if any(marker in token for token in tokens for marker in sticker_markers):
+            return True
+        if any(marker in token for token in tokens for marker in file_markers):
+            return False
+        try:
+            values = [value for value in self.text_values(
+                message, excluded=_MESSAGE_METADATA) if value.strip()]
+        except Exception:
+            values = []
+        joined = ' '.join(values).strip()
+        if not joined:
+            return True
+        return not re.search(r'[\u4e00-\u9fffA-Za-z0-9]', joined)
+
     @timed_method('uia.snapshot')
     def snapshot(self, allow_unmapped=False):
         root, p = self.bound(), self.cfg['profile']
@@ -1362,6 +1395,8 @@ class Bridge:
         non_text_node = None
         non_text_role = ''
         exchange_request = False
+        ignored_seen = False
+        ignored_node = None
         for role, message in dialogue:
             if role == 'system':
                 try:
@@ -1373,13 +1408,30 @@ class Bridge:
                 except Exception:
                     pass
                 continue
+            text = self.message_body(message)
+            if text and is_recall_notice_text(text):
+                ignored_seen = True
+                ignored_node = message
+                continue
             if role == 'unknown':
                 if message.CurrentIsOffscreen:
                     continue
+                if not text:
+                    if self.is_sticker_message(message):
+                        ignored_seen = True
+                        ignored_node = message
+                        continue
+                    non_text_last = True
+                    non_text_node = message
+                    non_text_role = 'candidate'
+                    continue
                 raise ValueError('message_direction_unknown')
-            text = self.message_body(message)
             if not text:
                 if message.CurrentIsOffscreen:
+                    continue
+                if self.is_sticker_message(message):
+                    ignored_seen = True
+                    ignored_node = message
                     continue
                 # A visible attachment still counts as the latest event.
                 non_text_last = True
@@ -1400,7 +1452,10 @@ class Bridge:
             messages.append(record)
             non_text_last = False
         if not messages:
-            if non_text_last and non_text_node is not None:
+            if ignored_seen and ignored_node is not None:
+                messages = [{'id': self.identity(ignored_node, '[系统消息]'),
+                             'role': 'system', 'text': '[系统消息]', 'kind': 'text'}]
+            elif non_text_last and non_text_node is not None:
                 messages = [{'id': self.identity(non_text_node, '[附件]'),
                              'role': non_text_role if non_text_role in
                              ('candidate', 'recruiter') else 'candidate',

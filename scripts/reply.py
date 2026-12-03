@@ -626,6 +626,7 @@ def listen(send=False):
             except Exception as exc:
                 store.setting('last_error', 'unknown_send_reconcile_failed:' + str(exc))
         cloud = cloud_preflight(cfg)
+        store.setting('listener_started_at', int(time.time()))
         store.setting('control', 'running')
         store.setting('pid', os.getpid())
         store.setting('send_enabled', str(bool(send)).lower())
@@ -664,7 +665,7 @@ def listen(send=False):
                     store.setting('exchange_request_conversation', '')
                 handoff = store.latest_handoff(snapshot['conversation_id'])
                 notes = [dict(note, at=handoff['at']) for note in handoffs] if handoff else []
-                recorder.record(snapshot, handoff=handoff, handoffs=notes,
+                recorder.record(snapshot, handoff=None if notes else handoff, handoffs=notes,
                                 last_reply_hint=last_reply_hint)
                 store.setting('records_error', '')
             except Exception as exc:
@@ -967,7 +968,7 @@ def listen(send=False):
                                     answer = {'action': 'manual', 'text': '云端回复多次超时或暂不可用，请人工处理'}
                             if answer:
                                 generation_retries.pop(key, None)
-                                if answer['action'] == 'skip':
+                                if answer['action'] == 'skip' and not answer.get('handoff'):
                                     store.discard_request(request['request_id'], answer.get('reason') or 'duplicate_reply',
                                                           version=request['version'])
                                 else:

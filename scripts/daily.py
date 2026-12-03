@@ -70,8 +70,10 @@ def validate_mapping(inventory, cloud_catalog, choices, config_root=None):
         position = c.get('cloud_position', '')
         if position not in cloud_catalog[project]:
             raise ValueError('必须选择该云端企业下的具体岗位')
-        records.append({**boss, 'enabled': True, 'cloud_project': project,
-                        'cloud_position': position})
+        record = {**boss, 'enabled': True, 'cloud_project': project, 'cloud_position': position}
+        if c.get('greeting_position'):
+            record['greeting_position'] = c['greeting_position']
+        records.append(record)
     if not any(r['enabled'] for r in records):
         raise ValueError('至少需要启用一个已映射岗位')
     return {'date': today(), 'account': inventory['account'], 'inventory_hash': inventory['inventory_hash'],

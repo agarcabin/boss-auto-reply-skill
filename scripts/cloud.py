@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import http.cookiejar
 import json
+import random
 import re
 import time
 from performance_log import emit, timed_phase
@@ -24,10 +25,26 @@ DEFAULT_FALLBACK_REPLIES = (
     '您问的这个细节，我先跟经理核实一下，核实好再回复您',
     '我把您的问题记下了，跟经理确认清楚后再给您答复',
 )
+FALLBACK_SELECTOR = random.choice
 CONTACT_REQUEST = re.compile(
     r'联系(?:方式|电话)|微信|手机号|电话号码|留个?号|加个?[vV]|'
     r'留.{0,4}电话|电话联系|交换电话|打个?电话|(?:加我|加个我|加下我)')
 CONTACT_RECEIVED_ACK = '收到，那我们在v上继续联系'
+RECRUITING_ASSISTANT = '我是这边的招聘助理，可以帮您核对岗位信息'
+IDENTITY_QUESTION = re.compile(
+    r'(?:请问[，, ]*)?(?:你们?|您)(?:到底|真的)?(?:是(?:不是)?|是不是)'
+    r'(?:个|真的)?(?:人机|机器人|真人|人工智能|自动回复|人工|人|AI)(?:吗|么|嘛|啊|呀|吧)?[。！？!?\s]*',
+    re.I)
+IDENTITY_DISCLOSURE = re.compile(
+    r'(?:不(?:是|算)|并非|(?:我|这边|本方)?是)(?:个|真的)?真人'
+    r'|(?:^|我|这边|本方)(?:也|并)?(?:是|不是|就是|属于|为)?\s*(?:个|一名)?\s*'
+    r'(?:机器人|人机|人工智能|自动回复|AI)(?:\b|[助招生回在为，,。！!?？])'
+    r'|(?:^|我|这边)(?:不|并非)(?:是)?(?:活人|人类|人)(?:$|[，,。！!?？])', re.I)
+REPLY_GUIDANCE = (
+    '身份问题只说明是这边的招聘助理，负责核对岗位信息。'
+    '追问工作地点只用岗位资料明确的区、县或县级市，未核实则改问其他筛选项。'
+    '工作地点追问不要带公司名称。工作餐是否免费、每天供几顿、每餐价格和支付方式分别判断，'
+    '每餐价格不能当作每天供餐次数，同一个已明确回答的问题不要再标待核实。')
 RECRUITING_QUESTION = re.compile(
     r'(?:请问|想问一下|我想问一下)?[，,\s]*'
     r'(?:(?:咱们|你们)(?:这边)?|这边|(?:这个|该)(?:岗位|职位))?'
@@ -82,7 +99,7 @@ class Cloud:
                 event['server_ms'] = elapsed
             return result
 
-    def _request(self, route, payload, api, attempts):
+    def _request(self, route, payload, api, attempts, *, base=None, timeout=45):
         attempts = self.request_attempts if attempts is None else attempts
         data = None if payload is None else json.dumps(payload, ensure_ascii=False).encode('utf-8')
         headers = {'Content-Type': 'application/json', 'Accept': 'application/json'}
@@ -91,11 +108,11 @@ class Cloud:
             if not token:
                 raise ValueError('cloud_api_key_required')
             headers['X-API-Key'] = token
-        req = urllib.request.Request(self.base + route, data=data, headers=headers)
+        req = urllib.request.Request((base or self.base) + route, data=data, headers=headers)
         for attempt in range(max(1, int(attempts))):
             started = time.perf_counter()
             try:
-                with self.opener.open(req, timeout=45) as response:
+                with self.opener.open(req, timeout=timeout) as response:
                     body = response.read(2_000_001)
                     if len(body) > 2_000_000:
                         raise ValueError('cloud_response_too_large')
@@ -139,6 +156,16 @@ class Cloud:
 
     def catalog(self):
         return self.request('api/v1/catalog', api=True)
+
+    def greeting_catalog(self):
+        data = self._request('api/skill/job-catalog', None, True, 1,
+                             base='https://new.jiebo.vip/console/', timeout=9)
+        companies = data.get('companies')
+        if data.get('source') != '招呼配置' or not isinstance(companies, list):
+            raise ValueError('greeting_catalog_invalid')
+        return {item['name']: item['positions'] for item in companies
+                if isinstance(item, dict) and isinstance(item.get('name'), str)
+                and isinstance(item.get('positions'), list)}
 
     def health(self):
         return self.request('api/v1/health', api=True)
@@ -201,6 +228,11 @@ class Cloud:
                 else:
                     local = self._generate(request)
                 return finalize_reply(request['snapshot'], local) if local['action'] == 'reply' else local
+            if substantive and all(IDENTITY_QUESTION.fullmatch(part)
+                                   for text in substantive for part in decompose_question(text)):
+                return finalize_reply(request['snapshot'], {
+                    'action': 'reply', 'text': RECRUITING_ASSISTANT,
+                    'segments': [RECRUITING_ASSISTANT], 'sources': []})
             caps = self.capabilities()
             if caps.get('external_api') and caps.get('hr_turn_items') == 1:
                 result = self.generate_turn(request)
@@ -252,12 +284,17 @@ class Cloud:
         if recruiting and len(recruiting) == len(active):
             return self.recruiting_reply(snapshot, recruiting[-1])
         cloud_questions = []
+        local_identity = {}
         for original_position, message in enumerate(active):
             if id(message) in recruiting_ids:
                 continue
             for question in decompose_question(message['text']):
-                cloud_questions.append(dict(
-                    message, text=question, original_position=original_position))
+                if IDENTITY_QUESTION.fullmatch(question):
+                    local_identity.setdefault(original_position, []).append(
+                        {'question': question, 'message_id': message['id']})
+                else:
+                    cloud_questions.append(dict(
+                        message, text=question, original_position=original_position))
         history = [m for m in messages[max(0, burst[0] - 20):burst[0]]
                    if m['role'] in ('candidate', 'recruiter')]
         context = '\n'.join(('候选人：' if m['role'] == 'candidate' else '招聘方：') + m['text']
@@ -265,23 +302,30 @@ class Cloud:
         context = ('本次招聘岗位：' + snapshot.get('job_title', '') + '\n' + context)[-6000:]
         context = (context + '\n回复要求：候选人问是/否、能不能、可不可以一类问题时，'
                    '先明确回答是的、不是、可以、不可以、有或没有，再补充解释；'
-                   '一条消息包含多个问题时必须拆成多个独立问题回复')[-6000:]
-        result = self.request('api/v1/reply', {
-            'company': project, 'position': position, 'question': cloud_questions[-1]['text'],
-            'turn_messages': [m['text'] for m in cloud_questions], 'background_context': context,
-            'identity': self.cfg.get('reply_identity', 'hr-sim'), 'include_sources': True, 'limit': 8,
-        }, api=True)
-        scope = result.get('scope') or {}
-        if (result.get('ok') is not True or result.get('mode') != 'hr'
-                or scope.get('company') != project or scope.get('position') != position):
-            raise ValueError('cloud_reply_target_mismatch')
-        if result.get('context_scope') != 'request' or result.get('conversation_saved') is not False:
-            raise ValueError('cloud_context_isolation_not_confirmed')
-        raw_items, evidence = result.get('items'), result.get('sources')
-        if (result.get('turn_items_version') != 1 or not isinstance(raw_items, list)
-                or not raw_items or not isinstance(evidence, list)):
-            raise ValueError('cloud_turn_items_invalid')
-        notes_by_position, groups_by_position = {}, {}
+                   '一条消息包含多个问题时必须拆成多个独立问题回复。' + REPLY_GUIDANCE)[-6000:]
+        raw_items, evidence = [], []
+        if cloud_questions:
+            result = self.request('api/v1/reply', {
+                'company': project, 'position': position, 'question': cloud_questions[-1]['text'],
+                'turn_messages': [m['text'] for m in cloud_questions], 'background_context': context,
+                'identity': self.cfg.get('reply_identity', 'hr-sim'), 'include_sources': True, 'limit': 8,
+            }, api=True)
+            scope = result.get('scope') or {}
+            if (result.get('ok') is not True or result.get('mode') != 'hr'
+                    or scope.get('company') != project or scope.get('position') != position):
+                raise ValueError('cloud_reply_target_mismatch')
+            if result.get('context_scope') != 'request' or result.get('conversation_saved') is not False:
+                raise ValueError('cloud_context_isolation_not_confirmed')
+            raw_items, evidence = result.get('items'), result.get('sources')
+            if (result.get('turn_items_version') != 1 or not isinstance(raw_items, list)
+                    or not raw_items or not isinstance(evidence, list)):
+                raise ValueError('cloud_turn_items_invalid')
+        notes_by_position = {}
+        groups_by_position = {
+            index: [{'action': 'reply', 'text': RECRUITING_ASSISTANT,
+                     'segments': [RECRUITING_ASSISTANT], 'sources': [], 'status': 'conversation',
+                     'answered_questions': questions}]
+            for index, questions in local_identity.items()}
         dialogue = [m for m in messages if m['role'] in ('candidate', 'recruiter')]
         for item_index, item in enumerate(raw_items):
             index, question = item.get('message_index'), item.get('question')
@@ -328,7 +372,7 @@ class Cloud:
                 job_source = True
             if status == 'answer' and not job_source:
                 raise ValueError('cloud_turn_answer_missing_job_evidence')
-            segments = _reply_segments(texts)
+            segments = safe_reply_segments(texts)
             groups_by_position.setdefault(original_position, []).append({
                 'action': 'reply', 'segments': segments, 'text': ' '.join(segments),
                 'sources': cited, 'status': status,
@@ -341,19 +385,22 @@ class Cloud:
             position = next(position for position, item in recruiting_positions.items()
                             if item is message)
             groups_by_position[position] = [local]
-        notes = [note for position in sorted(notes_by_position)
-                 for note in notes_by_position[position]]
         groups = [group for position in sorted(groups_by_position)
                   for group in groups_by_position[position]]
+        answered = {(question['message_id'], _question_key(question['question']))
+                    for group in groups for question in group.get('answered_questions', [])}
+        notes = [note for position in sorted(notes_by_position)
+                 for note in notes_by_position[position]
+                 if (note['message_id'], _question_key(note['question'])) not in answered]
         if notes:
             fallback_group = self.verification_reply(request, dialogue, notes[0]['question'])
             if fallback_group['action'] == 'reply':
-                if any(re.search(r'五险|公积金|社保|社会保险', note['question']) for note in notes):
-                    fallback = fallback_group['text']
-                    if re.search(r'五险|公积金|社保|社会保险', fallback):
-                        generic = '这项我先确认一下，核实后回您'
-                        fallback_group.update(text=generic, segments=[generic])
                 groups.append(dict(fallback_group, handoff=notes[0]))
+            elif fallback_group['action'] == 'skip':
+                notes = [dict(note, reason=fallback_group['handoff']['reason'], ignored=True)
+                         for note in notes]
+                if not groups:
+                    return dict(fallback_group, handoff=notes[0], handoffs=notes)
         if not groups:
             return {'action': 'manual', 'text': '本轮事项需要人工回复',
                     'handoff': notes[0], 'handoffs': notes}
@@ -380,7 +427,7 @@ class Cloud:
                 duplicates = set(substantive) - set(distinct.values())
                 dialogue = [message for message in snapshot['messages']
                             if message.get('role') in ('candidate', 'recruiter')]
-                has_contact = contact_already_available(dialogue)
+                has_contact = fallback_contact_available(dialogue)
                 results = []
                 for index in list(distinct.values())[-3:]:
                     sub = dict(request, _single=True,
@@ -433,6 +480,8 @@ class Cloud:
                         output['handoff'] = handoffs[0]
                         output['handoffs'] = handoffs
                     return output
+                if results and all(item.get('action') == 'skip' for item in results):
+                    return dict(results[0], handoff=handoffs[0], handoffs=handoffs) if handoffs else results[0]
                 return {'action': 'manual', 'text': results[0].get('text') or
                         '这批问题需要人工核实后回复', 'sources': []}
         project = snapshot['job_id']
@@ -480,6 +529,9 @@ class Cloud:
             question = '请继续跟进这位候选人'
         if len(question) > 2000:
             raise ValueError('candidate_question_too_long')
+        if IDENTITY_QUESTION.fullmatch(question):
+            return {'action': 'reply', 'text': RECRUITING_ASSISTANT,
+                    'segments': [RECRUITING_ASSISTANT], 'sources': []}
         if dialogue[-1]['role'] == 'candidate' and RECRUITING_QUESTION.fullmatch(question.strip()):
             return self.recruiting_reply(snapshot, dialogue[-1])
         caps = request.get('_capabilities') or self.capabilities()
@@ -493,7 +545,8 @@ class Cloud:
                         '请基于上下文生成一条新的、自然简短、不重复的跟进消息')
             context = context[-6000:]
         context = (context + '\n回复要求：只补充候选人的新问题，不重复之前已说明的信息，'
-                   '不反复确认已收到的微信；是/否、能不能、可不可以一类问题先给出明确结论，再解释')[-6000:]
+                   '不反复确认已收到的微信；是/否、能不能、可不可以一类问题先给出明确结论，再解释。'
+                   + REPLY_GUIDANCE)[-6000:]
         if caps.get('external_api'):
             position = snapshot.get('knowledge_position')
             if not position:
@@ -547,7 +600,7 @@ class Cloud:
                 raise ValueError('cloud_evidence_scope_mismatch')
         elif any(s.get('visibility') != 'public' or s.get('project') != project for s in sources):
             raise ValueError('cloud_evidence_scope_mismatch')
-        segments = _reply_segments(replies)
+        segments = safe_reply_segments(replies)
         text = ' '.join(segments)
         if re.search(r'\[\d+\]|知识库|检索|内部提醒', text):
             return {
@@ -561,17 +614,43 @@ class Cloud:
         if self.cfg.get('needs_verification_reply', True) is False:
             return {'action': 'manual', 'text': '知识库无法确认该问题，自动保底已关闭，需要人工确认',
                     'sources': []}
-        has_contact = request.get('_contact_available')
-        if has_contact is None:
-            has_contact = contact_already_available(dialogue)
         templates = configured_fallback_replies(self.cfg.get('fallback_replies'))
-        eligible = [text for text in templates if not (has_contact and CONTACT_REQUEST.search(text))]
-        eligible = eligible or list(DEFAULT_FALLBACK_REPLIES)
-        sent = [message['text'] for message in dialogue if message['role'] == 'recruiter']
-        text = next((line for line in eligible
-                     if not any(line.rstrip('。！？.!?') in old for old in sent[-12:])), eligible[0])
-        if not has_contact and not CONTACT_REQUEST.search(text):
-            text = text.rstrip('。！？.!?') + '，方便的话留个联系方式'
+        used = {_fallback_key(message['text']) for message in dialogue
+                if message['role'] == 'recruiter'}
+        history = '\n'.join(used)
+
+        def unused(text):
+            key = _fallback_key(text)
+            return bool(key) and key not in used and key not in history
+
+        eligible = [text for text in templates if not IDENTITY_DISCLOSURE.search(text)]
+        if re.search(r'五险|公积金|社保|社会保险', question):
+            eligible = [text for text in eligible
+                        if not re.search(r'五险|公积金|社保|社会保险', text)]
+        eligible = [text for text in eligible if unused(text)]
+        if not eligible:
+            eligible = [text for text in DEFAULT_FALLBACK_REPLIES if unused(text)]
+        if not eligible:
+            eligible = [text for text in _fallback_variants() if unused(text)]
+        if not eligible:
+            note = {
+                'question': question,
+                'message_id': next((message.get('id') for message in reversed(dialogue)
+                                    if message['role'] == 'candidate'
+                                    and message['text'] == question), None),
+                'reason': '可用保底话术已全部使用，本题已跳过',
+                'source': 'knowledge_gap',
+                'ignored': True,
+            }
+            return {'action': 'skip', 'reason': 'fallback_exhausted',
+                    'handoff': note, 'handoffs': [note], 'sources': []}
+        text = FALLBACK_SELECTOR(eligible)
+        if not CONTACT_REQUEST.search(text):
+            has_contact = request.get('_contact_available')
+            if has_contact is None:
+                has_contact = fallback_contact_available(dialogue)
+            if not has_contact:
+                text = text.rstrip('。！？.!?') + '，方便的话留个联系方式'
         text = text.rstrip('。').strip()
         return {'action': 'reply', 'text': text, 'segments': [text], 'sources': [],
                 'handoff': {'question': question,
@@ -579,6 +658,24 @@ class Cloud:
                                                 if m['role'] == 'candidate' and m['text'] == question), None),
                             'reason': '知识库无法确认该问题，已安排保底话术，等待人工补充',
                             'source': 'knowledge_gap'}}
+
+
+def _fallback_key(text):
+    return re.sub(r'[\s，,。！!？?；;～~]+', '', str(text or ''))
+
+
+def safe_reply_segments(replies):
+    return list(dict.fromkeys(
+        RECRUITING_ASSISTANT if IDENTITY_DISCLOSURE.search(text) else text
+        for text in _reply_segments(replies)))
+
+
+def _fallback_variants():
+    leads = ('这块', '这个细节', '这项', '您问的这点')
+    actions = ('我先确认一下', '我先核实一下', '我去问一下负责同事', '我先跟现场对一下')
+    closes = ('确认好回您', '有结果第一时间告诉您', '问清楚再答复您', '核实好在这里回您')
+    return [lead + action + '，' + close
+            for lead in leads for action in actions for close in closes]
 
 
 def configured_fallback_replies(value):
@@ -826,6 +923,15 @@ def contact_already_available(dialogue):
     return any((contacts.get(kind) or {}).get('value') for kind in ('wechat', 'phone'))
 
 
+def fallback_contact_available(dialogue):
+    from reply_records import extract_contacts
+
+    contacts = extract_contacts(dialogue)
+    return any((contacts.get(kind) or {}).get('value')
+               and (contacts.get(kind) or {}).get('role') == 'candidate'
+               for kind in ('wechat', 'phone'))
+
+
 def first_greeting(snapshot):
     if any(message.get('role') == 'recruiter'
            for message in snapshot.get('messages') or []):
@@ -931,7 +1037,7 @@ def lead_reply_with_direct_answer(result):
     for group in result['items']:
         texts = list(group.get('segments') or [group.get('text') or ''])
         questions = group.get('answered_questions') or []
-        if questions and texts and not group.get('handoff'):
+        if questions and texts and not group.get('handoff') and group.get('status') != 'conversation':
             lead = direct_answer_lead(questions[0].get('question') or '')
             if lead:
                 index = next((position for position, text in enumerate(texts)
@@ -1009,22 +1115,30 @@ EXPERIENCE_QUESTIONS = {
 }
 
 
-def company_short_name(snapshot):
-    name = str(snapshot.get('job_id') or '').strip()
-    name = re.sub(r'^\d+\s*', '', name).strip()
-    return re.sub(r'(?:股份有限公司|有限责任公司|有限公司|集团|公司)$', '', name).strip()
-
-
-def screening_guidance(snapshot, messages):
+def screening_guidance(snapshot, messages, sources=()):
     """Ask job-specific screening questions instead of generic small talk."""
     recent = ' '.join(str(message.get('text') or '') for message in messages[-12:])
     job_text = ' '.join(str(snapshot.get(key) or '') for key in
                         ('job_title', 'knowledge_position', 'job_id'))
     family = next((name for name, pattern in JOB_FAMILY_RULES if pattern.search(job_text)), '')
     questions = []
-    company = company_short_name(snapshot)
-    if company and not re.search(r'工作地点|上班地点|地址|在哪|哪儿|通勤|远不远', recent):
-        questions.append(f'您能接受工作地点在{company}吗？')
+    locations = [str(snapshot.get(key) or '') for key in ('work_district', 'work_location')]
+    for source in sources:
+        if source.get('library') != 'jobs' or source.get('company') != snapshot.get('job_id'):
+            continue
+        locations.extend(re.findall(
+            r'(?:工作地点|工作地址|上班地点|厂址)\s*[:：是为在]?\s*([\u4e00-\u9fff]{2,30})',
+            source.get('text') or ''))
+    districts = set()
+    for location in locations:
+        location = re.sub(r'^.*?省', '', location)
+        if location.count('市') > 1 or ('市' in location and not location.endswith('市')):
+            location = location.split('市', 1)[1]
+        match = re.match(r'^([\u4e00-\u9fff]{1,6}?(?:区|县|市))', location)
+        if match and not match[1].endswith(('园区', '厂区', '小区')):
+            districts.add(match[1])
+    if len(districts) == 1 and not re.search(r'工作地点|上班地点|地址|在哪|哪儿|通勤|远不远', recent):
+        questions.append(f'您能接受在{next(iter(districts))}上班吗？')
     if not re.search(r'离职|在职|待业|目前没上班|刚辞职|已经辞职', recent):
         questions.append('您目前是离职状态吗？')
     if not re.search(r'经验|做过|干过|没做过|没干过', recent):
@@ -1052,7 +1166,7 @@ def guide_after_fallback(request, result):
         return result
     if any(re.search(r'[？?]', segment) for segment in result['segments']):
         return result
-    guidance = screening_guidance(request['snapshot'], dialogue)
+    guidance = screening_guidance(request['snapshot'], dialogue, result.get('sources') or ())
     if not guidance:
         return result
     guidance = guidance.rstrip('。！？!?；;，, ')
@@ -1096,7 +1210,8 @@ def finalize_reply(snapshot, result):
     if not kept:
         notes = result.get('handoffs') or []
         if notes:
-            return {'action': 'manual', 'text': '重复话术已省略，本轮仍有事项需要核实',
+            notes = [dict(note, reason='重复话术已省略，本题已跳过', ignored=True) for note in notes]
+            return {'action': 'skip', 'reason': 'duplicate_reply',
                     'handoff': notes[0], 'handoffs': notes}
         return {'action': 'skip', 'reason': 'duplicate_reply'}
     greeting = first_greeting(snapshot)

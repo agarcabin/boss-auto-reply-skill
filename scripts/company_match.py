@@ -63,3 +63,26 @@ def choose_cloud_position(job_title, positions):
     """Select only a company's sole position; multiple positions need input."""
     positions = [str(position) for position in positions if str(position).strip()]
     return positions[0] if len(positions) == 1 else ''
+
+
+def greeting_positions(company, greeting_catalog):
+    source = match_cloud_company(company, greeting_catalog, {
+        '05 吉利桐乡': '05 桐乡星驱科技',
+    })
+    if not source:
+        return []
+    return list(dict.fromkeys(name.strip() for name in greeting_catalog[source]
+                              if isinstance(name, str) and name.strip()))
+
+
+def position_choices(company, knowledge_positions, greeting_catalog):
+    """Offer greeting names only where a valid reply target can be resolved."""
+    knowledge = dict.fromkeys(knowledge_positions)
+    choices = {name: (name, '') for name in knowledge}
+    for name in greeting_positions(company, greeting_catalog):
+        matches = [position for position in knowledge if compact(position) == compact(name)]
+        if len(matches) == 1:
+            choices[name] = (matches[0], name)
+        elif not matches and '综合岗位' in knowledge and name not in choices:
+            choices[f'{name}（综合岗位资料）'] = ('综合岗位', name)
+    return choices
