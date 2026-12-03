@@ -1,8 +1,8 @@
 ---
 name: boss-auto-reply
-description: 在本机 Windows 独立监听 BOSS 候选人消息并智能回复；用于配置、启动、暂停、继续、停止挂机回复、处理待回复会话，以及查询本地聊天记录和打开沟通报告，不启动自动招呼。
+description: 在本机 Windows 独立监听 BOSS 候选人消息并智能回复；用于配置、启动、暂停、继续、停止挂机回复、处理待回复会话，查询本地聊天记录和打开沟通报告；用户说“boss 自动回复 更新”或“boss-auto-reply 更新”时，从 GitHub 检查并更新技能版本，不启动自动招呼。
 metadata:
-  version: "0.0.5"
+  version: "0.0.6"
 ---
 
 # BOSS 独立挂机回复
@@ -26,6 +26,17 @@ metadata:
 - 多句回复按平台条数上限分条发送，不得为了合并到长度上限把多条短句拼成一条；首次问候单独一条。
 - 空闲轮询只轻量检测选中会话、最新消息和输入框，发现变化或到达定期复查时才读完整聊天。按 Codex 对话启用的详细耗时日志默认关闭。新版 MCP 可只读汇总监听健康、各阶段耗时与错误数。
 - 候选人主动发起微信、电话或附件简历申请时先核实并优先同意。沟通报告按最新我方回复时间排序和筛选，保底卡片尽量紧贴触发问题。
+
+## 从 GitHub 更新技能
+
+用户说“boss 自动回复 更新”或“boss-auto-reply 更新”时，将其视为更新本技能软件，不启动、暂停或重配监听器，也不启动自动招呼。更新源为 https://github.com/agarcabin/boss-auto-reply-skill。
+
+按自动打招呼技能的更新习惯，先核对本地改动和 GitHub 发布版本，再更新；默认跟随 GitHub 最新稳定 Release（main/stable），只有用户明确说 beta 时才选 beta。读取远端 Release、`release-manifest.json` 和 `CHANGELOG.md` 确认版本。下载 Release ZIP 时，必须用同名 `.sha256` 文件校验；校验失败或来源无法确认时保留现有安装并说明原因。更新前保留本机配置、DPAPI 密钥及 `%USERPROFILE%/.codex/state/boss-auto-reply` 数据，不覆盖或删除这些状态。若本地有未提交改动，先保留并避免覆盖。远端版本不高于本地时，只报告已经是最新版本，不重装。完成后报告更新前后版本、GitHub 来源和校验结果；软件更新本身不等于启动监听或发送消息。
+
+```text
+GitHub: https://github.com/agarcabin/boss-auto-reply-skill
+Latest stable release: https://github.com/agarcabin/boss-auto-reply-skill/releases/latest
+```
 
 ## 入口
 
