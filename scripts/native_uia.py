@@ -238,6 +238,30 @@ def is_closed_conversation_text(text):
         str(text or '').strip()))
 
 
+def contact_card_kind(text, role=''):
+    """Return phone/wechat/resume for a BOSS contact-exchange card."""
+    text = str(text or '').strip()
+    if not text:
+        return ''
+    if re.search(r'的手机号|复制手机号|的手机号码', text):
+        return 'phone'
+    if re.search(r'的微信号|复制微信号|的微信', text):
+        return 'wechat'
+    if (role == 'recruiter'
+            and re.search(r'的?简历', text)
+            and re.search(r'发送|发给您|查收|收到|交换|附件|下载', text)):
+        return 'resume'
+    if role == 'candidate':
+        if re.search(r'(?:手机号|手机号码|电话)\s*(?:是|为)?\s*[:：]?\s*1[3-9]\d{9}', text):
+            return 'phone'
+        if re.search(r'(?:微信号|微信|wx|vx)\s*(?:是|为)?\s*[:：]?\s*[A-Za-z0-9_-]{6,20}',
+                     text, re.I):
+            return 'wechat'
+        if re.search(r'这是我的简历|简历如下|简历在这里|简历发您|发给您简历', text):
+            return 'resume'
+    return ''
+
+
 def _send_unicode_text(value):
     units = value.encode('utf-16-le')
     records = []
@@ -849,6 +873,14 @@ class Bridge:
             return 'uia_select'
         raise ValueError('native_action_pattern_unavailable')
 
+    def invoke_submit(self, node):
+        """Prefer UIA Invoke for BOSS submit; its MSAA default action is a no-op."""
+        invoke = self.pattern(node, 10000, U.IUIAutomationInvokePattern)
+        if invoke:
+            invoke.Invoke()
+            return 'uia_invoke'
+        return self.invoke(node)
+
     def invoke_with_parents(self, node):
         for _ in range(6):
             if self.pattern(node, 10000, U.IUIAutomationInvokePattern):
@@ -1358,7 +1390,14 @@ class Bridge:
                 role = 'system'
             if role == 'system':
                 continue
-            messages.append({'id': self.identity(message, text), 'role': role, 'text': text, 'kind': 'text'})
+            record = {'id': self.identity(message, text), 'role': role, 'text': text, 'kind': 'text'}
+            card_kind = contact_card_kind(text, role)
+            if card_kind:
+                record['contact_kind'] = card_kind
+                if role == 'recruiter' and re.search(
+                        r'复制|的手机号|的手机号码|的微信号|的微信|的简历', text):
+                    record['platform'] = True
+            messages.append(record)
             non_text_last = False
         if not messages:
             if non_text_last and non_text_node is not None:
@@ -1368,6 +1407,11 @@ class Bridge:
                              'text': '[图片/附件]', 'kind': 'text'}]
             else:
                 raise ValueError('no_readable_dialogue')
+        contact_received = {}
+        if messages and messages[-1].get('contact_kind'):
+            last = messages[-1]
+            contact_received = {'kind': last['contact_kind'],
+                                'message_id': last['id'], 'text': last['text']}
         return {'conversation_id': self.contact_id(fields, row=row), 'candidate_name': name, 'job_id': project,
                 'candidate_gender': self.candidate_gender(root),
                 'job_recruiting_active': job_recruiting_active,
@@ -1375,6 +1419,7 @@ class Bridge:
                 'job_title': title, 'messages': messages,
                 'non_text_last': non_text_last,
                 'exchange_request': exchange_request,
+                'contact_received': contact_received,
                 'draft': self.editor_text(self.one(root, p['editor_class'], visible=True)),
                 'identity_verified': True, 'identity_scope': 'logical_name_job_and_runtime_messages',
                 'complete': True}
@@ -1905,7 +1950,7 @@ class Bridge:
             if len(send_nodes) != 1 or not send_nodes[0].CurrentIsEnabled:
                 raise ValueError('send_control_not_unique')
             with timed_phase(self.cfg, 'uia.submit', segment=index + 1):
-                self.invoke(send_nodes[0])
+                self.invoke_submit(send_nodes[0])
             sent, last_snapshot = self.await_send_receipt(typed, text)
             message_ids.append(sent['id'])
             texts.append(text)

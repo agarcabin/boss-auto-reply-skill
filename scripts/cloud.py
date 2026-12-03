@@ -27,6 +27,7 @@ DEFAULT_FALLBACK_REPLIES = (
 CONTACT_REQUEST = re.compile(
     r'联系(?:方式|电话)|微信|手机号|电话号码|留个?号|加个?[vV]|'
     r'留.{0,4}电话|电话联系|交换电话|打个?电话|(?:加我|加个我|加下我)')
+CONTACT_RECEIVED_ACK = '收到，那我们在v上继续联系'
 RECRUITING_QUESTION = re.compile(
     r'(?:请问|想问一下|我想问一下)?[，,\s]*'
     r'(?:(?:咱们|你们)(?:这边)?|这边|(?:这个|该)(?:岗位|职位))?'
@@ -158,8 +159,11 @@ class Cloud:
             raise ValueError('cloud_project_not_explicitly_allowed')
 
     def generate(self, request):
+        messages = request['snapshot'].get('messages') or []
+        if messages and messages[-1].get('platform') and is_contact_receipt(messages[-1]):
+            text = CONTACT_RECEIVED_ACK
+            return {'action': 'reply', 'text': text, 'segments': [text], 'sources': []}
         if not request.get('_single'):
-            messages = request['snapshot'].get('messages') or []
             active = active_questions(request)
             burst = [message['text'] for message in active]
             if not burst and _burst_indices(request['snapshot']):
@@ -182,7 +186,8 @@ class Cloud:
                 return {'action': 'skip', 'reason': 'smalltalk_already_handled'}
             if burst and any(is_contact_card(text) for text in burst) and all(
                     is_contact_card(text) or _smalltalk(text) for text in burst):
-                return {'action': 'skip', 'reason': 'contact_received_without_question'}
+                text = CONTACT_RECEIVED_ACK
+                return {'action': 'reply', 'text': text, 'segments': [text], 'sources': []}
         if not request.get('_single') and burst:
             substantive = [text for text in burst if not _smalltalk(text)]
             local_intro = not substantive and any(_platform_intro(text) for text in burst)
@@ -463,7 +468,12 @@ class Cloud:
                 start = index
                 while start > 0 and dialogue[start - 1]['role'] == 'candidate':
                     start -= 1
-                question = '\n'.join(m['text'] for m in dialogue[start:index + 1])
+                turn = [m['text'] for m in dialogue[start:index + 1]]
+                question = '\n'.join(turn)
+                if (all(_smalltalk(text) for text in turn)
+                        and any(_platform_intro(text) for text in turn)):
+                    text = '可以的，您想了解这个岗位的哪方面？'
+                    return {'action': 'reply', 'text': text, 'segments': [text], 'sources': []}
             else:
                 question = '请继续跟进这位候选人'
         if not question.strip():
@@ -746,15 +756,40 @@ def _defer_only(text):
 
 
 def _platform_intro(text):
+    compact = re.sub(r'[\s，,。！!？?；;～~]+', '', str(text or ''))
+    if not compact:
+        return False
+    greeting = r'(?:你|您)好'
+    interest = (r'我(?:对)?(?:这个|这份|该|贵)(?:职位|岗位|工作)'
+                r'(?:很|非常|挺|比较)?(?:有|感)?兴趣')
+    chat = (r'(?:(?:如|如果)?方便(?:的话)?)?(?:能否|能|可以|想)?(?:和您|跟您)?'
+            r'(?:聊聊|聊一聊|聊一下|聊下|沟通一下|沟通下|沟通|交流一下|交流)'
+            r'(?:吗|呢|呀)?')
     return bool(re.fullmatch(
-        r'(?:您?好|你好)[，,！!。\s]*能和您沟通一下吗[？?，,。\s]*'
-        r'我对这个岗位很有兴趣[。！!\s]*', (text or '').strip()))
+        r'(?:' + greeting + interest + chat + '|'
+        + greeting + chat + interest + r')', compact))
 
 
 def is_contact_card(text):
     return bool(re.search(r'复制(?:微信号|手机号|电话号码)', text or '') or re.fullmatch(
         r'\s*(?:我的?)?(?:微信号?|wx|vx|手机号|手机|电话)\s*(?:是|为)?'
         r'[:：\s]*[A-Za-z0-9_-]{6,20}\s*', text or '', re.I))
+
+
+def is_contact_receipt(message):
+    if not isinstance(message, dict):
+        return False
+    if message.get('contact_kind'):
+        return True
+    text = message.get('text') or ''
+    role = message.get('role')
+    if role == 'candidate' and is_contact_card(text):
+        return True
+    if role == 'recruiter' and re.search(
+            r'复制手机号|的手机号|复制微信号|的微信号|的简历', text):
+        return True
+    return bool(re.search(r'这是我的简历|简历如下|简历在这里|简历发您|发给您简历',
+                          text))
 
 
 def similar_reply(left, right):
@@ -1121,6 +1156,18 @@ def finalize_reply(snapshot, result):
                 'reason': '本轮问题较多，回复超过平台单次发送长度'}
         notes = [*(result.get('handoffs') or []), note]
         return {'action': 'manual', 'text': note['reason'], 'handoff': note, 'handoffs': notes}
+    if not snapshot.get('candidate_gender'):
+        def strip_salutation(text):
+            return re.sub(
+                r'^[\u4e00-\u9fffA-Za-z·]{1,4}(?:先生|女士|女生)[，,！!\s]*', '',
+                text or '').strip()
+        for group in kept:
+            group['segments'] = [part for part in
+                                 (strip_salutation(text) for text in group['segments'])
+                                 if part]
+            group['text'] = ' '.join(group['segments'])
+        segments = [part for part in
+                    (strip_salutation(text) for text in segments) if part]
     output = dict(result, segments=segments, text=' '.join(segments))
     if result.get('items'):
         output['items'] = kept

@@ -223,6 +223,44 @@ class EngineTests(unittest.TestCase):
         s['messages'].append({'id': 'human', 'role': 'recruiter', 'text': '我跟你聊', 'kind': 'text'})
         self.assertEqual(self.store.ingest(s, ['项目A'])['reason'], 'human_outbound_detected')
 
+    def test_page_reload_id_churn_keeps_known_replies_owned(self):
+        s = snapshot('reload', extra=[
+            {'id': 'r1', 'role': 'recruiter', 'text': '你好', 'kind': 'text'},
+            {'id': 'c2', 'role': 'candidate', 'text': '工资多少', 'kind': 'text'},
+        ])
+        self.store.ingest(s, ['项目A'], new_is_event=True)
+        reloaded = json.loads(json.dumps(s))
+        for index, message in enumerate(reloaded['messages']):
+            message['id'] = 'reload-' + str(index)
+        result = self.store.ingest(reloaded, ['项目A'], new_is_event=True)
+        self.assertNotEqual(result.get('reason'), 'human_outbound_detected')
+        reloaded['messages'].append(
+            {'id': 'human', 'role': 'recruiter', 'text': '我跟你聊', 'kind': 'text'})
+        self.assertEqual(self.store.ingest(reloaded, ['项目A'])['reason'],
+                         'human_outbound_detected')
+
+    def test_platform_contact_card_is_not_human_outbound(self):
+        s = snapshot('card', extra=[
+            {'id': 'c2', 'role': 'candidate', 'text': '可以回我一下吗', 'kind': 'text'},
+        ])
+        self.store.ingest(s, ['项目A'], new_is_event=True)
+        s['messages'].append({
+            'id': 'phone-card', 'role': 'recruiter',
+            'text': '13812345678\n候选人的手机号：13812345678\n复制手机号',
+            'kind': 'text', 'platform': True, 'contact_kind': 'phone'})
+        result = self.store.ingest(s, ['项目A'])
+        self.assertNotEqual(result.get('reason'), 'human_outbound_detected')
+
+    def test_four_segments_are_split_into_three_plus_one(self):
+        s, r = self.event()
+        segments = ['第一段', '第二段', '第三段', '第四段']
+        self.store.respond(r['request_id'], r['version'], 'reply', ' '.join(segments),
+                           segments=segments)
+        adapter = MultiSender()
+        result = self.store.dispatch(r['request_id'], s, adapter, True)
+        self.assertEqual(result['state'], 'sent')
+        self.assertEqual(adapter.groups, [[['第一段', '第二段', '第三段'], ['第四段']]])
+
     def test_pause_and_observe_mode_block_send(self):
         s, r = self.ready()
         sender = Sender()

@@ -265,7 +265,7 @@ def serve():
         params = message.get('params') or {}
         if method == 'initialize':
             result = {'protocolVersion': '2024-11-05', 'capabilities': {'tools': {}},
-                      'serverInfo': {'name': 'boss-auto-reply', 'version': '0.0.4'}}
+                      'serverInfo': {'name': 'boss-auto-reply', 'version': '0.0.7'}}
         elif method == 'ping':
             result = {}
         elif method == 'tools/list':

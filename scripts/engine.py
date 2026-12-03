@@ -231,7 +231,20 @@ class Store:
                         'last_role': previous['messages'][-1]['role'] if previous.get('messages') else ''}
             old_ids = {m['id'] for m in previous['messages']}
             new = [m for m in snapshot['messages'] if m['id'] not in old_ids and m['role'] != 'system']
-            owned = [m for m in new if m['role'] == 'recruiter']
+            # WebView runtime ids change after a page reload even though the
+            # visible history is unchanged. Match known outbound texts before
+            # treating an id-churned reply as a human takeover.
+            previous_owned = {}
+            for message in previous['messages']:
+                if message['role'] == 'recruiter':
+                    previous_owned[message['text']] = previous_owned.get(message['text'], 0) + 1
+            owned, seen_owned = [], {}
+            for message in new:
+                if message['role'] != 'recruiter' or message.get('platform'):
+                    continue
+                seen_owned[message['text']] = seen_owned.get(message['text'], 0) + 1
+                if seen_owned[message['text']] > previous_owned.get(message['text'], 0):
+                    owned.append(message)
             # A first sighting establishes the conversation baseline. Existing
             # recruiter messages may come from prior outreach or platform
             # notices and must not latch the conversation as human-owned.
@@ -981,6 +994,8 @@ class Store:
                 groups = [[s for s in (answer.get('segments') or [answer.get('text', '')]) if s]]
             if not groups or not groups[0]:
                 raise ValueError('reply_segments_invalid')
+            if len(groups) == 1 and len(groups[0]) > 3:
+                groups = [groups[0][i:i + 3] for i in range(0, len(groups[0]), 3)]
             if len(groups) > 1:
                 if not hasattr(adapter, 'send_many'):
                     raise ValueError('multi_reply_not_supported')
@@ -1056,6 +1071,16 @@ class Store:
         except Exception as exc:
             with self.db() as db:
                 reason = str(exc) or type(exc).__name__
+                if reason in ('reply_segments_invalid', 'multi_reply_not_supported',
+                              'send_not_calibrated'):
+                    db.execute("UPDATE requests SET state='cancelled',reason=?,updated=? WHERE id=?",
+                               (reason, time.time(), request_id))
+                    db.execute("UPDATE conversations SET manual=1,reason=? WHERE id=?",
+                               (reason, r['conversation']))
+                    self.write_handoff(db, r['conversation'], self.unconfirmed_question(answer, fresh),
+                                       '自动回复格式校验未通过，请人工处理',
+                                       'agent_handoff', request_id, time.time())
+                    return {'state': 'manual', 'request_id': request_id, 'reason': reason}
                 if reason in ('human_quote_present', 'quote_preview_unverified'):
                     db.execute("UPDATE requests SET state='cancelled',reason=?,updated=? WHERE id=?",
                                (reason, time.time(), request_id))

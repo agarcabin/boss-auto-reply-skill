@@ -822,6 +822,21 @@ def listen(send=False):
                                         '未排队：' + str(queued.get('reason') or ''))
                                     store.setting('overlay_notice_until', time.time() + 12)
                             current_since_none = False
+                        contact = snapshot.get('contact_received') or {}
+                        last_message = snapshot['messages'][-1]
+                        if (contact and last_message.get('platform') and not current_event
+                                and not force_current
+                                and store.setting('control') == 'running'):
+                            marker = str(contact.get('message_id') or '')
+                            latch = 'contact_ack:' + current_cid
+                            if marker and store.setting(latch) != marker:
+                                queued = store.requeue_current(
+                                    snapshot, cfg['allowed_jobs'], cfg['max_rounds'],
+                                    release_latches=True, force_reply=True)
+                                if queued.get('state') in ('pending', 'ready'):
+                                    store.setting(latch, marker)
+                                    current_event = True
+                                    forced_request = queued['request_id']
                         if current_event:
                             store.setting(
                                 'overlay_stage',
@@ -889,18 +904,25 @@ def listen(send=False):
                                     store.setting('overlay_notice', '该会话岗位未映射，已打开并转人工处理')
                                     store.setting('overlay_notice_until', time.time() + 30)
                                     continue
-                                if any(marker in str(exc) for marker in CONVERSATION_READ_ERRORS):
+                                if (any(marker in str(exc) for marker in CONVERSATION_READ_ERRORS)
+                                        or transient_native_error(exc)):
                                     failures = opening_retries.get(opening['id'], 0) + 1
                                     if failures <= 2:
                                         opening_retries[opening['id']] = failures
+                                        delay = 0 if failures == 1 else 10
                                         store.finish_unread_opening(opening, 'opening', str(exc),
-                                                                    retry_after=5 * failures)
+                                                                    retry_after=delay)
+                                        store.setting(
+                                            'overlay_stage',
+                                            '会话读取失败，正在重试' if delay == 0
+                                            else '会话读取失败，10 秒后重试')
                                     else:
                                         opening_retries.pop(opening['id'], None)
                                         skipped.add(cid)
                                         store.finish_unread_opening(opening, 'manual', str(exc))
                                         store.record_handoff(cid, '', '会话无法可靠打开，请人工查看未读消息',
                                                              'agent_handoff')
+                                        store.setting('last_error', '')
                                     wait_next()
                                     continue
                                 store.finish_unread_opening(
@@ -1153,11 +1175,12 @@ def listen(send=False):
                         selected_reader.invalidate()
                         transient_failures += 1
                         store.setting('overlay_stage', '页面刷新，正在自动恢复')
-                        try:
-                            native.call('prepare_messages')
-                        except Exception:
-                            pass
-                        time.sleep(1)
+                        if transient_failures == 1:
+                            try:
+                                native.call('prepare_messages')
+                            except Exception:
+                                pass
+                        time.sleep(2)
                         continue
                     if opening:
                         store.setting('overlay_stage', '未读会话仍待核对，已暂停监听')

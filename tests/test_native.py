@@ -6,13 +6,22 @@ from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / 'scripts'))
 from native_uia import (Bridge, classify_message, is_platform_notice_text,
-                        is_closed_conversation_text,
+                        is_closed_conversation_text, contact_card_kind,
                         normalized_editor_text, parse_contact_texts, parse_job_card_texts,
                         recover_inventory_title)
 from reply_overlay import BUTTON_WIDTH, button_geometry
 
 
 class NativeParserTests(unittest.TestCase):
+    def test_contact_card_kind(self):
+        self.assertEqual(contact_card_kind(
+            '15867886420\n史佳玲的手机号： 15867886420\n复制手机号', 'recruiter'), 'phone')
+        self.assertEqual(contact_card_kind(
+            'samplewx123\n候选人的微信号：samplewx123\n复制微信号', 'recruiter'), 'wechat')
+        self.assertEqual(contact_card_kind('我的微信号：samplewx123', 'candidate'), 'wechat')
+        self.assertEqual(contact_card_kind('我的手机号：13812345678', 'candidate'), 'phone')
+        self.assertEqual(contact_card_kind('方便的话留个联系方式', 'recruiter'), '')
+
     def test_receipt_preview_requires_exact_tail_same_thread_and_empty_editor(self):
         b = Bridge.__new__(Bridge)
         b.cfg = {'profile': {'item_class': 'row', 'name_class': 'header',

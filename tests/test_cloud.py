@@ -511,6 +511,41 @@ class CloudTests(unittest.TestCase):
             server.assert_not_called()
         self.assertEqual(output['segments'], ['你好', '可以的，您想了解这个岗位的哪方面？'])
 
+    def test_current_boss_default_greeting_does_not_trigger_fallback(self):
+        messages = [{'id': 'intro', 'role': 'candidate',
+                     'text': '你好，我对这个职位很有兴趣，如方便能否聊聊？'}]
+        with patch.object(self.client, 'request') as server:
+            output = self.client.generate({'snapshot': dict(self.request['snapshot'], messages=messages)})
+            server.assert_not_called()
+        self.assertEqual(output['segments'], ['你好', '可以的，您想了解这个岗位的哪方面？'])
+        self.assertNotIn('handoff', output)
+
+    def test_boss_default_greeting_with_recruiting_question_stays_local(self):
+        messages = [
+            {'id': 'intro', 'role': 'candidate', 'text': '你好，我对这个职位很有兴趣，如方便能否聊聊？'},
+            {'id': 'status', 'role': 'candidate', 'text': '请问还招人吗？'},
+        ]
+        snapshot = dict(self.request['snapshot'], messages=messages, job_recruiting_active=True)
+        with patch.object(self.client, 'request') as server:
+            output = self.client.generate({'snapshot': snapshot})
+            server.assert_not_called()
+        self.assertEqual(output['segments'], ['你好', '这个岗位目前还在招'])
+        self.assertNotIn('handoff', output)
+
+    def test_forced_reply_after_boss_greeting_does_not_use_fallback(self):
+        messages = [
+            {'id': 'intro', 'role': 'candidate', 'text': '你好，我对这个职位很有兴趣，如方便能否聊聊？'},
+            {'id': 'own', 'role': 'recruiter', 'text': '你好'},
+        ]
+        with patch.object(self.client, 'request') as server:
+            output = self.client.generate({
+                'snapshot': dict(self.request['snapshot'], messages=messages),
+                'force_reply': True,
+            })
+            server.assert_not_called()
+        self.assertEqual(output['segments'], ['可以的，您想了解这个岗位的哪方面？'])
+        self.assertNotIn('handoff', output)
+
     def test_verified_recruiting_status_does_not_bypass_knowledge_for_other_questions(self):
         messages = self.request['snapshot']['messages'] + [
             {'id': 'status', 'role': 'candidate', 'text': '还招人吗？'},
@@ -542,13 +577,25 @@ class CloudTests(unittest.TestCase):
                 'action': 'reply', 'segments': ['白班是 7:30 到19:30。']})
         self.assertEqual(result['action'], 'skip')
 
-    def test_contact_card_without_new_question_does_not_call_model(self):
+    def test_contact_card_without_new_question_acknowledges_receipt(self):
         with patch.object(self.client, 'request') as server:
             output = self.client.generate({'snapshot': {'messages': [
                 {'id': '1', 'role': 'recruiter', 'text': '白班是7:30到19:30'},
                 {'id': '2', 'role': 'candidate',
                  'text': '13812345678\n候选人的微信号：13812345678\n复制微信号'}]}})
-        self.assertEqual(output['action'], 'skip')
+        self.assertEqual(output['action'], 'reply')
+        self.assertEqual(output['segments'], ['收到，那我们在v上继续联系'])
+        server.assert_not_called()
+
+    def test_platform_phone_exchange_card_is_acknowledged(self):
+        card = ('15867886420\n史佳玲的手机号： 15867886420\n复制手机号')
+        with patch.object(self.client, 'request') as server:
+            output = self.client.generate({'snapshot': {'messages': [
+                {'id': '1', 'role': 'candidate', 'text': '可以回我一下吗'},
+                {'id': '2', 'role': 'recruiter', 'text': card,
+                 'platform': True, 'contact_kind': 'phone'}]}})
+        self.assertEqual(output['action'], 'reply')
+        self.assertEqual(output['segments'], ['收到，那我们在v上继续联系'])
         server.assert_not_called()
 
     def test_greeting_is_merged_into_the_following_question(self):
