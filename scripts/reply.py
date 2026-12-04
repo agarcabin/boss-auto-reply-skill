@@ -332,10 +332,13 @@ class Native:
             with os.fdopen(fd, 'w', encoding='utf-8') as f:
                 json.dump({'action': action, 'config': self.cfg, 'trace_request_id': request_context.get(),
                            **kwargs}, f, ensure_ascii=False)
+            timeout = 50
+            if action == 'send_many':
+                timeout = max(timeout, 12 * sum(len(group) for group in kwargs['groups']))
             result = subprocess.run([str(native_python), '-X', 'utf8',
                                      str(ROOT / 'scripts/native_uia.py'), name],
                                     capture_output=True, text=True, encoding='utf-8-sig',
-                                    errors='replace', timeout=50,
+                                    errors='replace', timeout=timeout,
                                     creationflags=subprocess.CREATE_NO_WINDOW)
             try:
                 value = json.loads(result.stdout)

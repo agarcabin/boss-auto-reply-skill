@@ -2131,8 +2131,8 @@ class Bridge:
 
     def send_many(self, expected, groups, quote_ids=None):
         """Send several reply groups to the same conversation in order."""
-        if (not isinstance(groups, list) or not 1 <= len(groups) <= 3
-                or any(not isinstance(group, list) for group in groups)
+        if (not isinstance(groups, list) or not groups
+                or any(not isinstance(group, list) or not 1 <= len(group) <= 3 for group in groups)
                 or (quote_ids is not None and (not isinstance(quote_ids, list)
                                                or len(quote_ids) != len(groups)))):
             raise ValueError('reply_groups_invalid')

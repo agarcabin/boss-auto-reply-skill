@@ -681,7 +681,7 @@ class Store:
                 topic_guided=False, wechat_guided=False, reason=''):
         if action not in ('reply', 'manual', 'skip'):
             raise ValueError('action_must_be_reply_or_manual')
-        if action == 'reply' and (not isinstance(text, str) or not text.strip() or len(text) > 1000):
+        if action == 'reply' and (not isinstance(text, str) or not text.strip()):
             raise ValueError('reply_text_invalid')
         with self.db() as db:
             row = db.execute('SELECT * FROM requests WHERE id=?', (request_id,)).fetchone()
@@ -1001,8 +1001,7 @@ class Store:
                 groups = [[s for s in (answer.get('segments') or [answer.get('text', '')]) if s]]
             if not groups or not groups[0]:
                 raise ValueError('reply_segments_invalid')
-            if len(groups) == 1 and len(groups[0]) > 3:
-                groups = [groups[0][i:i + 3] for i in range(0, len(groups[0]), 3)]
+            groups = [group[i:i + 3] for group in groups for i in range(0, len(group), 3)]
             if len(groups) > 1:
                 if not hasattr(adapter, 'send_many'):
                     raise ValueError('multi_reply_not_supported')

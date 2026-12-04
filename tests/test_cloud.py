@@ -144,7 +144,7 @@ class CloudTests(unittest.TestCase):
         request = {'snapshot': snapshot, 'wechat_already_requested': False,
                    'recent_reply_rounds': [{'wechat_guided': False}]}
         result = self.client.generate(request)
-        self.assertEqual(result['segments'], ['不客气的，后面有想了解的，可以加一下微信，随时联系'])
+        self.assertEqual(result['segments'], ['不客气的', '后面有想了解的，可以加一下微信，随时联系'])
         self.assertTrue(result['wechat_guided'])
         for excluded in (dict(request, wechat_already_requested=True),
                          dict(request, recent_reply_rounds=[{'wechat_guided': True}]),
@@ -354,8 +354,8 @@ class CloudTests(unittest.TestCase):
         output = finalize_reply({'messages': [
             {'role': 'candidate', 'text': '工作时间和内容'}]}, result)
         self.assertEqual(len(output['items']), 2)
-        self.assertEqual([len(group['segments']) for group in output['items']], [3, 3])
-        self.assertEqual(len(output['segments']), 6)
+        self.assertEqual([len(group['segments']) for group in output['items']], [4, 3])
+        self.assertEqual(output['segments'], ['你好', *result['segments']])
 
     def test_common_courtesies_are_answered_without_cloud(self):
         cases = (
@@ -374,15 +374,15 @@ class CloudTests(unittest.TestCase):
                 capabilities.assert_not_called()
                 self.assertEqual(output['segments'], [expected])
 
-    def test_five_one_segment_items_are_packed_without_losing_text(self):
+    def test_five_one_segment_items_are_preserved(self):
         from cloud import finalize_reply
 
         texts = ['工作地点在桐乡', '排班做六休一', '早上八点开始', '工资每月十二号发', '住宿在厂区附近']
         result = {'action': 'reply', 'items': [{'segments': [text], 'text': text} for text in texts]}
         output = finalize_reply(self.request['snapshot'], result)
         self.assertEqual(output['action'], 'reply')
-        self.assertEqual(len(output['segments']), 4)
-        self.assertTrue(all(text in output['text'] for text in texts))
+        self.assertEqual(output['segments'], texts)
+        self.assertEqual([item['segments'] for item in output['items']], [[text] for text in texts])
 
     def test_legacy_cloud_is_not_called_as_if_stateless(self):
         with patch.object(self.client, 'capabilities', return_value={}), patch.object(self.client, 'request') as request:

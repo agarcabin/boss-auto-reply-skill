@@ -3,9 +3,6 @@ from __future__ import annotations
 import re
 
 
-MAX_REPLY_SEGMENTS = 3
-
-
 def _split_at_second_comma(sentence):
     parts = []
     start = 0
@@ -25,17 +22,7 @@ def _split_at_second_comma(sentence):
     return parts
 
 
-def _pack(parts, limit):
-    parts = list(parts)
-    while len(parts) > limit:
-        index = min(
-            range(len(parts) - 1),
-            key=lambda position: len(parts[position]) + len(parts[position + 1]))
-        parts[index:index + 2] = [parts[index] + '，' + parts[index + 1]]
-    return parts
-
-
-def split_reply_text(text, limit=MAX_REPLY_SEGMENTS):
+def split_reply_text(text):
     """Split replies without retaining sentence punctuation.
 
     Periods, question marks and line breaks separate messages. Semicolons are
@@ -54,6 +41,4 @@ def split_reply_text(text, limit=MAX_REPLY_SEGMENTS):
         part = part.strip().strip('，, ').rstrip('。？！?!；;，, ')
         if part:
             cleaned.append(part)
-    if not cleaned:
-        return []
-    return _pack(cleaned, max(1, int(limit)))
+    return cleaned

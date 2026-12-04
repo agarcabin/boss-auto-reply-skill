@@ -14,6 +14,19 @@ from reply_overlay import BUTTON_WIDTH, button_geometry
 
 
 class NativeParserTests(unittest.TestCase):
+    def test_native_send_many_accepts_more_than_three_batches(self):
+        bridge = Bridge.__new__(Bridge)
+        expected = {'conversation_id': 'conversation', 'job_id': 'job'}
+        groups = [[f'消息{i}'] for i in range(5)]
+        bridge.send_segments = Mock(side_effect=[
+            {'message_ids': [str(i)], 'texts': group} for i, group in enumerate(groups)
+        ])
+        bridge.snapshot = Mock(return_value=expected)
+        bridge.verify_batch_continuation = Mock()
+        receipt = bridge.send_many(expected, groups)
+        self.assertEqual(receipt['texts'], [group[0] for group in groups])
+        self.assertEqual(bridge.verify_batch_continuation.call_count, 4)
+
     def test_recall_notice_text(self):
         for text in ('你撤回了一条消息', '王琪撤回了一条消息',
                      '对方撤回了一条消息', '撤回了一条消息'):

@@ -444,7 +444,6 @@ class Cloud:
                         results.append({
                             'action': 'manual', 'text': '', 'sources': [],
                         })
-                budget = 4
                 items = []
                 handoffs = [item['handoff'] for item in results if item.get('handoff')]
                 used_fallback = False
@@ -454,8 +453,6 @@ class Cloud:
                     segments = [s for s in
                                 (item.get('segments') or [item.get('text', '')])
                                 if s]
-                    segments = segments[:2][:budget]
-                    budget -= len(segments)
                     if segments:
                         items.append(dict(item, segments=segments,
                                           text=' '.join(segments)))
@@ -802,7 +799,7 @@ def _facet_question(facet, suffix):
 
 
 def _reply_segments(replies):
-    parts = split_reply_text('。'.join(str(reply) for reply in replies))
+    parts = [part for reply in replies for part in split_reply_text(reply)]
     if not parts:
         raise ValueError('cloud_reply_text_invalid')
     return parts
@@ -1013,9 +1010,7 @@ def add_reply_guidance(request, result):
             or re.search(r'不用|不考虑|不加|不想|就在平台|平台聊|先不|先别', ' '.join(tail))):
         return result
     phrase = contact_guidance(snapshot)
-    if len(result['segments'][-1]) + len(phrase) + 1 > 300 or len(result['text']) + len(phrase) + 1 > 1000:
-        return result
-    return dict(append_guidance(result, phrase, -1), wechat_guided=True)
+    return dict(append_guidance(result, phrase), wechat_guided=True)
 
 
 def contact_guidance(snapshot):
@@ -1082,21 +1077,14 @@ def apply_direct_answer(text, lead):
     return lead + '，' + text
 
 
-def append_guidance(result, phrase, index=-1):
-    segments = list(result['segments'])
-    index %= len(segments)
+def append_guidance(result, phrase):
     phrase = phrase.strip().rstrip('。！？!?；;，, ')
-    current = segments[index].rstrip('。！？!?；;，, ')
-    segments[index] = (current + '，' + phrase) if current and phrase else (current or phrase)
+    segments = [*result['segments'], phrase]
     output = dict(result, segments=segments, text=' '.join(segments))
     if result.get('items'):
-        groups = []
-        start = 0
-        for group in result['items']:
-            end = start + len(group['segments'])
-            texts = segments[start:end]
-            groups.append(dict(group, segments=texts, text=' '.join(texts)))
-            start = end
+        groups = list(result['items'])
+        texts = [*groups[-1]['segments'], phrase]
+        groups[-1] = dict(groups[-1], segments=texts, text=' '.join(texts))
         output['items'] = groups
     return output
 
@@ -1169,26 +1157,7 @@ def guide_after_fallback(request, result):
     guidance = screening_guidance(request['snapshot'], dialogue, result.get('sources') or ())
     if not guidance:
         return result
-    guidance = guidance.rstrip('。！？!?；;，, ')
-    segments = list(result['segments'])
-    groups = result.get('items')
-    last_group = groups[-1] if groups else None
-    group_segments = list(last_group.get('segments') or []) if last_group else []
-    if (len(segments) >= 4 or len(group_segments) >= 3
-            or len(segments[-1]) + len(guidance) + 1 > 300
-            or len(result['text']) + len(guidance) + 1 > 1000):
-        return dict(append_guidance(result, guidance, -1), topic_guided=True)
-    if last_group:
-        groups = [dict(group) for group in groups]
-        group_segments.append(guidance)
-        groups[-1].update(segments=group_segments, text=' '.join(group_segments))
-        segments.append(guidance)
-        return dict(result, segments=segments, text=' '.join(segments),
-                    items=groups, topic_guided=True)
-    if len(segments) >= 3:
-        return dict(append_guidance(result, guidance, -1), topic_guided=True)
-    segments.append(guidance)
-    return dict(result, segments=segments, text=' '.join(segments), topic_guided=True)
+    return dict(append_guidance(result, guidance), topic_guided=True)
 
 
 def finalize_reply(snapshot, result):
@@ -1231,44 +1200,11 @@ def finalize_reply(snapshot, result):
                     '', body[0])
             body = [text for text in body if text]
         first = [greeting] + body
-        if len(first) > 3:
-            first = first[:2] + [' '.join(first[2:])]
         kept[0].update(segments=first, text=' '.join(first))
     segments = [text for group in kept for text in group['segments']]
-    grouped = (len(kept) <= 3 and all(len(group['segments']) <= 3 for group in kept))
-    if len(segments) > 4 and not grouped:
-        compact = list(segments)
-        while len(compact) > 4:
-            protected = 1 if greeting and compact[0] == greeting else 0
-            fitting = [
-                (len(compact[i]) + len(compact[i + 1]) + 1, i)
-                for i in range(len(compact) - 1)
-                if len(compact[i]) + len(compact[i + 1]) + 1 <= 300
-                and not (protected and i == 0)
-            ]
-            if not fitting:
-                note = {'question': '', 'source': 'agent_handoff',
-                        'reason': '本轮问题较多，回复超过平台单次发送长度'}
-                notes = [*(result.get('handoffs') or []), note]
-                return {'action': 'manual', 'text': note['reason'], 'handoff': note, 'handoffs': notes}
-            _, index = min(fitting)
-            compact[index:index + 2] = [compact[index] + ' ' + compact[index + 1]]
-        if len(' '.join(compact)) > 1000:
-            note = {'question': '', 'source': 'agent_handoff',
-                    'reason': '本轮问题较多，回复超过平台单次发送长度'}
-            notes = [*(result.get('handoffs') or []), note]
-            return {'action': 'manual', 'text': note['reason'], 'handoff': note, 'handoffs': notes}
-        combined = {'segments': compact, 'text': ' '.join(compact), 'action': 'reply',
-                    'answered_questions': [question for group in kept
-                                           for question in group.get('answered_questions') or []]}
-        fallback = next((group['handoff'] for group in kept if group.get('handoff')), None)
-        if fallback:
-            combined['handoff'] = fallback
-        kept = [combined]
-        segments = compact
-    if grouped and (len(' '.join(segments)) > 1000 or any(len(text) > 300 for text in segments)):
+    if any(len(text) > 300 for text in segments):
         note = {'question': '', 'source': 'agent_handoff',
-                'reason': '本轮问题较多，回复超过平台单次发送长度'}
+                'reason': '单条回复超过发送长度'}
         notes = [*(result.get('handoffs') or []), note]
         return {'action': 'manual', 'text': note['reason'], 'handoff': note, 'handoffs': notes}
     if not snapshot.get('candidate_gender'):

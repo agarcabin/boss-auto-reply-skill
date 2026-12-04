@@ -272,6 +272,18 @@ class EngineTests(unittest.TestCase):
         self.assertEqual(result['state'], 'sent')
         self.assertEqual(adapter.groups, [[['第一段', '第二段', '第三段'], ['第四段']]])
 
+    def test_more_than_three_batches_preserve_messages_and_answer_order(self):
+        s, r = self.event()
+        segments = [f'第{i}段' + '内容' * 55 for i in range(12)]
+        items = [{'segments': segments[:7]}, {'segments': segments[7:]}]
+        self.store.respond(r['request_id'], r['version'], 'reply', ' '.join(segments),
+                           segments=segments, items=items)
+        adapter = MultiSender()
+        result = self.store.dispatch(r['request_id'], s, adapter, True)
+        self.assertEqual(result['state'], 'sent')
+        self.assertEqual(adapter.groups, [[segments[:3], segments[3:6], segments[6:7],
+                                          segments[7:10], segments[10:]]])
+
     def test_pause_and_observe_mode_block_send(self):
         s, r = self.ready()
         sender = Sender()

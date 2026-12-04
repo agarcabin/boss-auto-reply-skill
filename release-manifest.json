@@ -1,9 +1,9 @@
 {
   "schema": "boss-auto-reply-release/v1",
   "name": "boss-auto-reply",
-  "version": "0.0.8",
+  "version": "0.0.9",
   "channel": "stable",
-  "released_at": "2026-12-03",
+  "released_at": "2026-12-04",
   "mcp": {
     "command": "runtime/env/Scripts/python.exe",
     "args": [
@@ -17,6 +17,6 @@
     "records": "scripts/reply_records.py",
     "report": "scripts/reply_report.py"
   },
-  "package": "dist/boss-auto-reply-0.0.8.zip",
-  "checksum": "dist/boss-auto-reply-0.0.8.zip.sha256"
+  "package": "dist/boss-auto-reply-0.0.9.zip",
+  "checksum": "dist/boss-auto-reply-0.0.9.zip.sha256"
 }
