@@ -21,6 +21,7 @@ from threading import Thread
 from engine import Store, candidate_question
 from cloud import (Cloud, DEFAULT_FALLBACK_REPLIES, FALLBACK_REPLY_LIMIT, REPLY_STYLES,
                    RETRYABLE_CLOUD_ERRORS, configured_fallback_replies)
+from fallback_catalog import local_lines
 
 ROOT = Path(__file__).resolve().parents[1]
 # Windows Store Python virtualizes AppData; native PowerShell cannot see those files.
@@ -32,13 +33,16 @@ REPLY_RECORDS_ROOT = Path.home() / 'Desktop/自动招呼/03 回复记录'
 CONVERSATION_READ_ERRORS = ('conversation_snapshot_failed', 'conversation_not_opened',
                             'conversation_not_uniquely_available', 'selected_contact_not_unique')
 ACCOUNT_CONFIG_FIELDS = (
-    'reply_style', 'fallback_replies', 'poll_seconds', 'max_rounds',
+    'reply_style', 'fallback_replies', 'fallback_local_replies', 'fallback_disabled',
+    'poll_seconds', 'max_rounds',
     'allowed_jobs', 'job_aliases', 'job_enabled',
     'enabled_jobs', 'disabled_jobs', 'daily_mapping_file',
 )
 ACCOUNT_CONFIG_DEFAULTS = {
     'reply_style': REPLY_STYLES[0],
     'fallback_replies': list(DEFAULT_FALLBACK_REPLIES),
+    'fallback_local_replies': None,
+    'fallback_disabled': [],
     'poll_seconds': 5,
     'max_rounds': 0,
     'allowed_jobs': [],
@@ -116,6 +120,7 @@ def overlay_label(snapshot):
 
 def config():
     value = load(STATE / 'config.json')
+    value.setdefault('state_dir', str(STATE))
     changed = False
     config_root = str(value.get('job_config_root') or '')
     if config_root and Path(config_root).name == LEGACY_CONFIG_ROOT.name:
@@ -164,7 +169,7 @@ def switch_account(cfg, account):
     return cfg
 
 
-def save_reply_preferences(account, style, text):
+def save_reply_preferences(account, style, text, *, shared=None, disabled=None):
     if style not in REPLY_STYLES:
         raise ValueError('请选择一个回复风格。')
     lines = text.splitlines()
@@ -175,7 +180,12 @@ def save_reply_preferences(account, style, text):
     if not account or str(cfg.get('account') or '').strip() != account:
         raise ValueError('BOSS 账号已切换，请重新打开设置。')
     cfg['reply_style'] = style
-    cfg['fallback_replies'] = configured_fallback_replies(lines)
+    if disabled is None:
+        cfg['fallback_replies'] = configured_fallback_replies(lines)
+    else:
+        cfg['fallback_local_replies'] = local_lines(
+            {'fallback_local_replies': lines}, shared or [], DEFAULT_FALLBACK_REPLIES)
+        cfg['fallback_disabled'] = sorted(set(disabled))
     cfg['automation_revision'] = str(time.time_ns())
     save(STATE / 'config.json', cfg)
     return cfg
@@ -273,6 +283,7 @@ def refresh_live_settings(cfg):
         return False
     for field in ('allowed_jobs', 'job_aliases', 'job_enabled', 'enabled_jobs',
                   'disabled_jobs', 'daily_mapping_file', 'reply_style', 'fallback_replies',
+                  'fallback_local_replies', 'fallback_disabled',
                   'needs_verification_reply', 'poll_seconds', 'max_rounds', 'mode'):
         if field in latest:
             cfg[field] = copy.deepcopy(latest[field])
@@ -1365,6 +1376,9 @@ def main():
     if args.command == 'run':
         return listen(args.send)
     if args.command == 'start':
+        from stable_update import check_daily
+
+        update = check_daily()
         if sync_job_selection(cfg):
             save(STATE / 'config.json', cfg)
         check = doctor(cfg)
@@ -1383,7 +1397,7 @@ def main():
         if proc.poll() is not None:
             raise ValueError('listener_did_not_stay_running; inspect listener.stderr.log')
         return output({'pid': proc.pid, 'state': 'started', 'send_enabled': args.send,
-                       'mode': cfg['mode'], 'note': 'Cloud mode generates automatically; Agent mode requires an active consumer'})
+                       'mode': cfg['mode'], 'stable_update': update, 'note': 'Cloud mode generates automatically; Agent mode requires an active consumer'})
 
 
 if __name__ == '__main__':

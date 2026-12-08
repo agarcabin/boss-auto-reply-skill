@@ -7,7 +7,8 @@ import time
 import tkinter as tk
 from tkinter import messagebox, ttk
 
-from cloud import Cloud, FALLBACK_REPLY_LIMIT, REPLY_STYLES, configured_fallback_replies
+from cloud import Cloud, DEFAULT_FALLBACK_REPLIES, FALLBACK_REPLY_LIMIT, REPLY_STYLES
+from fallback_catalog import fallback_key, local_lines, read_cache
 from company_match import choose_cloud_position, greeting_positions, match_cloud_company, position_choices
 from daily import fingerprint, normalize_inventory, today, validate_mapping
 from preferences import DEFAULT_ROOT, Preferences
@@ -124,6 +125,10 @@ class MappingWindow:
         ttk.Button(preferences, text='回复偏好…', command=self.open_reply_preferences).pack(
             side='right', padx=14, pady=8)
 
+        self.auto_update_stable = tk.BooleanVar(value=self.cfg.get('auto_update_stable', True))
+        ttk.Checkbutton(preferences, text='自动更新正式版', variable=self.auto_update_stable,
+                        command=self.save_auto_update).pack(side='right', padx=(6, 0), pady=8)
+
         self.message = tk.StringVar(value='配置加载中，请稍后...')
         self.message_label = tk.Label(content, textvariable=self.message, bg=BG, fg=MUTED,
                                       anchor='w', font=('Microsoft YaHei UI', 9))
@@ -176,8 +181,18 @@ class MappingWindow:
     @staticmethod
     def reply_preferences_text(cfg):
         style = cfg.get('reply_style') or REPLY_STYLES[0]
-        count = len(configured_fallback_replies(cfg.get('fallback_replies')))
-        return f'回复风格  {style}    ·    保底话术  {count} 条'
+        return f'回复风格  {style}    ·    云端与本地保底话术'
+
+    def save_auto_update(self):
+        cfg = reply.config()
+        cfg['auto_update_stable'] = self.auto_update_stable.get()
+        try:
+            reply.save(reply.STATE / 'config.json', cfg)
+        except OSError:
+            self.auto_update_stable.set(self.cfg.get('auto_update_stable', True))
+            self.message.set('自动更新设置保存失败')
+            return
+        self.cfg['auto_update_stable'] = cfg['auto_update_stable']
 
     def open_reply_preferences(self):
         if self.reply_preferences_window is not None:
@@ -195,7 +210,7 @@ class MappingWindow:
         self.reply_preferences_window = window
         window.title('回复偏好')
         window.transient(self.root)
-        window.minsize(570, 380)
+        window.minsize(660, 540)
         window.grab_set()
         panel = ttk.Frame(window, padding=18)
         panel.pack(fill='both', expand=True)
@@ -208,21 +223,79 @@ class MappingWindow:
                                  state='readonly', style='Mapping.TCombobox')
         style_box.pack(side='left')
 
-        ttk.Label(panel, text='保底话术').pack(anchor='w')
-        ttk.Label(panel, text=f'每行一条，可增删或调整顺序，每条最多 {FALLBACK_REPLY_LIMIT} 字。'
-                             '系统优先使用近期未发过的话术；留联系方式会根据聊天记录补充。',
-                  wraplength=520, justify='left').pack(anchor='w', pady=(4, 8))
+        cache = read_cache(self.state / 'shared-fallback-replies.json')
+        shared = cache or []
+        custom = local_lines(cfg, shared, DEFAULT_FALLBACK_REPLIES)
+        disabled = set(cfg.get('fallback_disabled') or [])
+        status = tk.StringVar(window, value='正在同步云端话术…')
+        ttk.Label(panel, textvariable=status).pack(anchor='w', pady=(0, 5))
         templates = ttk.Frame(panel)
         templates.pack(fill='both', expand=True)
-        editor = tk.Text(templates, width=58, height=8, wrap='word', padx=8, pady=7,
-                         font=('Microsoft YaHei UI', 10), undo=True)
-        scrollbar = ttk.Scrollbar(templates, orient='vertical', command=editor.yview)
-        editor.configure(yscrollcommand=scrollbar.set)
+        canvas = tk.Canvas(templates, bg=BG, highlightthickness=0, height=290)
+        scrollbar = ttk.Scrollbar(templates, orient='vertical', command=canvas.yview)
+        canvas.configure(yscrollcommand=scrollbar.set)
         scrollbar.pack(side='right', fill='y')
-        editor.pack(side='left', fill='both', expand=True)
-        editor.insert('1.0', '\n'.join(configured_fallback_replies(cfg.get('fallback_replies'))))
+        canvas.pack(side='left', fill='both', expand=True)
+        rows = ttk.Frame(canvas)
+        body = canvas.create_window((0, 0), window=rows, anchor='nw')
+        rows.bind('<Configure>', lambda _event: canvas.configure(scrollregion=canvas.bbox('all')))
+        canvas.bind('<Configure>', lambda event: canvas.itemconfigure(body, width=event.width))
         error = tk.StringVar(window)
         tk.Label(panel, textvariable=error, bg=BG, fg='#a05b10', anchor='w').pack(fill='x', pady=(3, 3))
+
+        def toggle(key, value):
+            if value.get():
+                disabled.discard(key)
+            else:
+                disabled.add(key)
+
+        def remove(line):
+            custom.remove(line)
+            disabled.discard(fallback_key(line))
+            render()
+
+        def render():
+            for child in rows.winfo_children():
+                child.destroy()
+            for label, lines, editable in (('云端统一话术', shared, False), ('本地自定义', custom, True)):
+                ttk.Label(rows, text=label).pack(anchor='w', pady=(8, 3))
+                if not lines:
+                    ttk.Label(rows, text='暂无话术').pack(anchor='w', padx=8)
+                for line in lines:
+                    row = ttk.Frame(rows)
+                    row.pack(fill='x', pady=2)
+                    key = fallback_key(line)
+                    choice = tk.BooleanVar(window, value=key not in disabled)
+                    check = ttk.Checkbutton(row, variable=choice,
+                                            command=lambda key=key, choice=choice: toggle(key, choice))
+                    check.choice = choice
+                    check.pack(side='left')
+                    ttk.Label(row, text=line, wraplength=475, justify='left').pack(side='left', fill='x', expand=True)
+                    if editable:
+                        ttk.Button(row, text='删除', command=lambda line=line: remove(line)).pack(side='right')
+
+        add_row = ttk.Frame(panel)
+        add_row.pack(fill='x', pady=(7, 0))
+        new_line = tk.StringVar(window)
+        entry = ttk.Entry(add_row, textvariable=new_line)
+        entry.pack(side='left', fill='x', expand=True)
+
+        def add(_event=None):
+            line = new_line.get().strip()
+            key = fallback_key(line)
+            if not key or len(line) > FALLBACK_REPLY_LIMIT:
+                error.set(f'请输入一条 {FALLBACK_REPLY_LIMIT} 字符以内的话术。')
+            elif any(fallback_key(text) == key for text in [*shared, *custom]):
+                error.set('这条话术已存在。')
+            else:
+                custom.append(line)
+                new_line.set('')
+                error.set('')
+                render()
+
+        ttk.Button(add_row, text='添加本地话术', command=add).pack(side='right', padx=(6, 0))
+        entry.bind('<Return>', add)
+        render()
 
         def close(_event=None):
             self.reply_preferences_window = None
@@ -231,7 +304,8 @@ class MappingWindow:
         def save_preferences():
             try:
                 current = reply.save_reply_preferences(
-                    self.inventory['account'], style.get(), editor.get('1.0', 'end-1c'))
+                    self.inventory['account'], style.get(), '\n'.join(custom),
+                    shared=shared, disabled=disabled)
             except (OSError, ValueError) as exc:
                 error.set(str(exc))
                 return
@@ -242,14 +316,30 @@ class MappingWindow:
         buttons = ttk.Frame(panel)
         buttons.pack(fill='x')
         ttk.Button(buttons, text='取消', command=close).pack(side='right')
-        ttk.Button(buttons, text='保存回复偏好', command=save_preferences).pack(side='right', padx=(0, 8))
+        save_button = ttk.Button(buttons, text='保存回复偏好', command=save_preferences, state='disabled')
+        save_button.pack(side='right', padx=(0, 8))
         window.protocol('WM_DELETE_WINDOW', close)
         window.bind('<Escape>', close)
-        def focus_next(event):
-            event.widget.tk_focusNext().focus_set()
-            return 'break'
 
-        editor.bind('<Tab>', focus_next)
+        def apply_catalog(result):
+            if self.reply_preferences_window is not window:
+                return
+            if result is not None:
+                shared[:] = result
+                custom[:] = local_lines({'fallback_local_replies': custom}, shared, DEFAULT_FALLBACK_REPLIES)
+            status.set(f'云端统一话术 {len(shared)} 条' if result is not None
+                       else ('云端暂不可用，显示上次同步的清单' if cache is not None else '云端暂不可用'))
+            render()
+            save_button.configure(state='normal')
+
+        def fetch_catalog():
+            try:
+                result = Cloud(dict(cfg, state_dir=str(self.state))).shared_fallback_catalog()
+            except ValueError:
+                result = None
+            self.root.after(0, apply_catalog, result)
+
+        threading.Thread(target=fetch_catalog, daemon=True).start()
         style_box.focus_set()
 
     def _fit_window_height(self):

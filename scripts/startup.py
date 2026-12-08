@@ -22,6 +22,9 @@ def status():
 
 
 def prepare(inventory):
+    from stable_update import check_daily
+
+    update = check_daily()
     normalized = normalize_inventory(inventory)
     path = reply.STATE / 'daily-inventory.json'
     reply.save(path, normalized)
@@ -50,4 +53,5 @@ def prepare(inventory):
     if r.returncode:
         raise ValueError('mapping_window_launch_failed')
     return {'state': 'mapping_window_requested', 'account': normalized['account'],
-            'jobs': [j['title'] for j in normalized['jobs']], 'same_day_mapping_reused': bool(old)}
+            'jobs': [j['title'] for j in normalized['jobs']], 'same_day_mapping_reused': bool(old),
+            'stable_update': update}

@@ -12,7 +12,9 @@ import urllib.error
 import urllib.parse
 import urllib.request
 from difflib import SequenceMatcher
+from pathlib import Path
 from credentials import load_key
+from fallback_catalog import fallback_key as _fallback_key, local_lines, parse_shared, read_cache, write_cache
 from segmentation import split_reply_text
 
 
@@ -167,6 +169,28 @@ class Cloud:
                 if isinstance(item, dict) and isinstance(item.get('name'), str)
                 and isinstance(item.get('positions'), list)}
 
+    def shared_fallback_catalog(self):
+        now = time.monotonic()
+        if now < getattr(self, '_fallback_refresh_at', 0):
+            return self._shared_fallbacks
+        state = self.cfg.get('state_dir')
+        cache = Path(state) / 'shared-fallback-replies.json' if state else None
+        cached = getattr(self, '_shared_fallbacks', None)
+        if cached is None:
+            cached = read_cache(cache)
+        try:
+            cached = parse_shared(self._request('api/v1/fallback-replies', None, True, 1, timeout=5))
+            if cache:
+                try:
+                    write_cache(cache, cached)
+                except OSError:
+                    pass
+        except (OSError, ValueError):
+            pass
+        self._shared_fallbacks = cached
+        self._fallback_refresh_at = now + 60
+        return cached
+
     def health(self):
         return self.request('api/v1/health', api=True)
 
@@ -308,7 +332,7 @@ class Cloud:
             result = self.request('api/v1/reply', {
                 'company': project, 'position': position, 'question': cloud_questions[-1]['text'],
                 'turn_messages': [m['text'] for m in cloud_questions], 'background_context': context,
-                'identity': self.cfg.get('reply_identity', 'hr-sim'), 'include_sources': True, 'limit': 8,
+                'identity': self.cfg.get('reply_identity', 'hr-sim'), 'include_sources': True,
             }, api=True)
             scope = result.get('scope') or {}
             if (result.get('ok') is not True or result.get('mode') != 'hr'
@@ -348,7 +372,7 @@ class Cloud:
                         'reason': '本轮该事项需要人工核实'}
                 notes_by_position.setdefault(original_position, []).append(note)
                 continue
-            style_name = self.cfg.get('reply_style', REPLY_STYLES[0])
+            style_name = result.get('reply_style') or self.cfg.get('reply_style', REPLY_STYLES[0])
             styles = [style for style in item.get('styles') or [] if style.get('style') == style_name]
             if len(styles) != 1:
                 raise ValueError('cloud_style_not_unique')
@@ -611,7 +635,15 @@ class Cloud:
         if self.cfg.get('needs_verification_reply', True) is False:
             return {'action': 'manual', 'text': '知识库无法确认该问题，自动保底已关闭，需要人工确认',
                     'sources': []}
-        templates = configured_fallback_replies(self.cfg.get('fallback_replies'))
+        shared = self.shared_fallback_catalog() if self.cfg.get('state_dir') else None
+        if shared is None and self.cfg.get('fallback_local_replies') is None:
+            pools = [configured_fallback_replies(self.cfg.get('fallback_replies')),
+                     DEFAULT_FALLBACK_REPLIES, _fallback_variants()]
+        else:
+            local = local_lines(self.cfg, shared or [], DEFAULT_FALLBACK_REPLIES)
+            disabled = set(self.cfg.get('fallback_disabled') or [])
+            pools = [[text for text in shared or [] if _fallback_key(text) not in disabled],
+                     [text for text in local if _fallback_key(text) not in disabled]]
         used = {_fallback_key(message['text']) for message in dialogue
                 if message['role'] == 'recruiter'}
         history = '\n'.join(used)
@@ -620,15 +652,13 @@ class Cloud:
             key = _fallback_key(text)
             return bool(key) and key not in used and key not in history
 
-        eligible = [text for text in templates if not IDENTITY_DISCLOSURE.search(text)]
-        if re.search(r'五险|公积金|社保|社会保险', question):
-            eligible = [text for text in eligible
-                        if not re.search(r'五险|公积金|社保|社会保险', text)]
-        eligible = [text for text in eligible if unused(text)]
-        if not eligible:
-            eligible = [text for text in DEFAULT_FALLBACK_REPLIES if unused(text)]
-        if not eligible:
-            eligible = [text for text in _fallback_variants() if unused(text)]
+        benefit = re.compile(r'五险|公积金|社保|社会保险')
+        eligible = []
+        for pool in pools:
+            eligible = [text for text in pool if unused(text) and not IDENTITY_DISCLOSURE.search(text)
+                        and not (benefit.search(question) and benefit.search(text))]
+            if eligible:
+                break
         if not eligible:
             note = {
                 'question': question,
@@ -655,10 +685,6 @@ class Cloud:
                                                 if m['role'] == 'candidate' and m['text'] == question), None),
                             'reason': '知识库无法确认该问题，已安排保底话术，等待人工补充',
                             'source': 'knowledge_gap'}}
-
-
-def _fallback_key(text):
-    return re.sub(r'[\s，,。！!？?；;～~]+', '', str(text or ''))
 
 
 def safe_reply_segments(replies):

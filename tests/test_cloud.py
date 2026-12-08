@@ -689,6 +689,32 @@ class CloudTests(unittest.TestCase):
         self.assertEqual(output['text'], template)
         self.assertNotIn('留个联系方式', output['text'])
 
+    def test_selected_cloud_fallbacks_precede_local_and_exclude_unchecked_lines(self):
+        from cloud import _fallback_key
+
+        cloud = ['没勾选的话术，加个微信', '云端话术，加个微信']
+        local = ['本地话术，加个微信']
+        self.client.cfg.update(state_dir='unused', fallback_local_replies=local,
+                               fallback_disabled=[_fallback_key(cloud[0])])
+        messages = [{'role': 'candidate', 'text': '工资呢', 'id': 'q'}]
+        with patch.object(self.client, 'shared_fallback_catalog', return_value=cloud):
+            self.assertEqual(self.client.verification_reply({}, messages, '工资呢')['text'], cloud[1])
+            messages.insert(0, {'role': 'recruiter', 'text': cloud[1]})
+            self.assertEqual(self.client.verification_reply({}, messages, '工资呢')['text'], local[0])
+            messages.insert(0, {'role': 'recruiter', 'text': local[0]})
+            self.assertEqual(self.client.verification_reply({}, messages, '工资呢')['action'], 'skip')
+
+    def test_cloud_fallback_catalog_uses_cache_after_reconnect_failure(self):
+        import tempfile
+
+        with tempfile.TemporaryDirectory() as state:
+            self.client.cfg['state_dir'] = state
+            with patch.object(self.client, '_request', return_value={'replies': ['云端话术']}):
+                self.assertEqual(self.client.shared_fallback_catalog(), ['云端话术'])
+            other = Cloud(self.client.cfg)
+            with patch.object(other, '_request', side_effect=ValueError('cloud_unavailable')):
+                self.assertEqual(other.shared_fallback_catalog(), ['云端话术'])
+
     def test_unused_wechat_fallback_allowed_after_prior_invitation(self):
         self.client.cfg['fallback_replies'] = [
             '这块我先确认一下，方便的话加个微信，确认好我在微信上回您']
